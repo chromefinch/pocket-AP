@@ -1,10 +1,145 @@
 // Dashboard View — Authentic RaspAP 3-column topology with orthogonal SVG bus connectors and live OpenWrt runtime state.
 
-import { esc, icon, fmtUptime } from '../utils/dom.js';
+import { esc, icon, fmtUptime, fmtRate } from '../utils/dom.js';
 import { renderDeviceIllustration } from '../utils/devices.js';
 import { navigate } from '../state/store.js';
+import { getRealtimeStats } from '../api/openwrt.js';
 
 let ipTab = 'local'; // 'local' | 'public'
+let selectedDev = '';
+let rtPollHandle = null;
+
+function fmtSpan(firstMs, lastMs) {
+  const sec = Math.max(0, Math.round((lastMs - firstMs) / 1000));
+  if (sec < 5) return 'Live';
+  if (sec < 60) return `-${sec}s → Now`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `-${m}m ${s}s → Now` : `-${m}m → Now`;
+}
+
+function buildSmoothPath(coords) {
+  if (!coords.length) return '';
+  if (coords.length === 1) return `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  if (coords.length === 2) {
+    return `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)} L${coords[1].x.toFixed(1)},${coords[1].y.toFixed(1)}`;
+  }
+  let d = `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  for (let i = 1; i < coords.length - 1; i++) {
+    const mx = (coords[i].x + coords[i + 1].x) / 2;
+    const my = (coords[i].y + coords[i + 1].y) / 2;
+    d += ` Q${coords[i].x.toFixed(1)},${coords[i].y.toFixed(1)} ${mx.toFixed(1)},${my.toFixed(1)}`;
+  }
+  const last = coords[coords.length - 1];
+  d += ` L${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+  return d;
+}
+
+function buildRates(points) {
+  // luci.getRealtimeStats returns [[timestamp, rx_bytes, rx_pkts, tx_bytes, tx_pkts], ...]
+  if (!Array.isArray(points) || points.length < 2) return [];
+  const rates = [];
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1];
+    const cur = points[i];
+    const dt = Math.max(1, Number(cur[0]) - Number(prev[0]));
+    const rx = Math.max(0, (Number(cur[1]) - Number(prev[1])) / dt);
+    const tx = Math.max(0, (Number(cur[3]) - Number(prev[3])) / dt);
+    rates.push({ t: Number(cur[0]), rx, tx });
+  }
+  return rates;
+}
+
+function smoothRateSeries(vals) {
+  if (vals.length < 3) return vals;
+  const out = [vals[0]];
+  for (let i = 1; i < vals.length - 1; i++) {
+    out.push(vals[i - 1] * 0.2 + vals[i] * 0.6 + vals[i + 1] * 0.2);
+  }
+  out.push(vals[vals.length - 1]);
+  return out;
+}
+
+function renderTrafficSvg(rates) {
+  if (!rates.length) {
+    return `<div style="padding:42px 0; text-align:center; color:var(--text-dim);">Waiting for realtime traffic samples…</div>`;
+  }
+  const dup = rates.length === 1;
+  const pts = dup ? [rates[0], rates[0]] : rates;
+  const rxRaw = pts.map((r) => r.rx);
+  const txRaw = pts.map((r) => r.tx);
+  const rxSmoothed = smoothRateSeries(rxRaw);
+  const txSmoothed = smoothRateSeries(txRaw);
+
+  const rxPeak = Math.max(0, ...rxRaw);
+  const txPeak = Math.max(0, ...txRaw);
+  const maxVal = Math.max(12500, ...rxSmoothed, ...txSmoothed) * 1.15;
+
+  const W = 720, H = 188, padL = 62, padR = 14, padT = 12, padB = 12;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baseY = padT + plotH;
+  const midY = (padT + baseY) / 2;
+
+  const xAt = (i) => padL + (i / Math.max(1, pts.length - 1)) * plotW;
+  const yAt = (v) => padT + (1 - Math.min(maxVal, Math.max(0, v)) / Math.max(1, maxVal)) * plotH;
+
+  const rxCoords = rxSmoothed.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
+  const txCoords = txSmoothed.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
+
+  const rxPath = buildSmoothPath(rxCoords);
+  const txPath = buildSmoothPath(txCoords);
+  const rxArea = `${rxPath} L${rxCoords[rxCoords.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${rxCoords[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+  const txArea = `${txPath} L${txCoords[txCoords.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${txCoords[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+
+  const rxEnd = rxCoords[rxCoords.length - 1];
+  const txEnd = txCoords[txCoords.length - 1];
+  const spanLabel = rates.length >= 2 ? fmtSpan(rates[0].t * 1000, rates[rates.length - 1].t * 1000) : 'Live';
+
+  return `
+    <svg class="chart-svg" style="height:188px;" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Live interface throughput">
+      <defs>
+        <linearGradient id="dash-rt-rx" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+        </linearGradient>
+        <linearGradient id="dash-rt-tx" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--warn)" stop-opacity="0.16"/>
+          <stop offset="100%" stop-color="var(--warn)" stop-opacity="0.01"/>
+        </linearGradient>
+      </defs>
+      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>
+      <line x1="${padL}" y1="${midY.toFixed(1)}" x2="${W - padR}" y2="${midY.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3"/>
+      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="var(--border-strong)"/>
+      <text x="${padL - 6}" y="${padT + 8}" text-anchor="end" fill="var(--text-dim)" font-size="9.5" font-family="var(--font-mono)">${esc(fmtRate(maxVal))}</text>
+      <text x="${padL - 6}" y="${(midY + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(fmtRate(maxVal / 2))}</text>
+      <text x="${padL - 6}" y="${baseY}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">0 bps</text>
+      <path d="${rxArea}" fill="url(#dash-rt-rx)"/>
+      <path d="${txArea}" fill="url(#dash-rt-tx)"/>
+      <path d="${rxPath}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="${txPath}" fill="none" stroke="var(--warn)" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle cx="${rxEnd.x.toFixed(1)}" cy="${rxEnd.y.toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--surface)" stroke-width="1.4"/>
+      <circle cx="${txEnd.x.toFixed(1)}" cy="${txEnd.y.toFixed(1)}" r="3.1" fill="var(--warn)" stroke="var(--surface)" stroke-width="1.3"/>
+    </svg>
+    <div class="rf-spark-legend">
+      <span class="rf-legend-items">
+        <span class="rf-legend-dot"><i style="background:var(--accent);"></i>RX Peak: ${esc(fmtRate(rxPeak))}</span>
+        <span class="rf-legend-dot"><i style="background:var(--warn);"></i>TX Peak: ${esc(fmtRate(txPeak))}</span>
+      </span>
+      <span>${esc(spanLabel)}</span>
+    </div>
+  `;
+}
+
+function dashDevLabel(devName, snap) {
+  if (snap?.sta?.ifname === devName) return `${devName} (WWAN Uplink · ${snap.sta.bandShort || snap.sta.bandLabel || 'STA'})`;
+  const apRadio = (snap?.radios ?? []).find((r) => r.activeIfname === devName);
+  if (apRadio) return `${devName} (Hotspot · ${apRadio.bandLabel || apRadio.bandShort})`;
+  if (devName === 'br-lan') return `${devName} (LAN Bridge)`;
+  if (devName === snap?.uplinks?.ethernet?.device) return `${devName} (Ethernet WAN)`;
+  const d = snap?.netDevs?.[devName];
+  return `${devName} (${d?.up ? 'up' : 'down'})`;
+}
 
 function renderLeftBusSvg(uplinks) {
   // 4 left rows aligned to .topo-endpoint icon centers -> converge on x=55 -> router at y=174, x=110
@@ -63,13 +198,14 @@ export const dashboardView = {
   id: 'dashboard',
   title: 'Dashboard',
 
-  render(container, state, { refresh }) {
-    const snap = state.snapshot;
-    if (!snap) {
-      container.innerHTML = `<div class="card"><div class="card-body">Loading live router status from OpenWrt…</div></div>`;
-      return;
+  cleanup() {
+    if (rtPollHandle) {
+      clearInterval(rtPollHandle);
+      rtPollHandle = null;
     }
+  },
 
+  renderTop(snap) {
     const wifiClients = snap.clients.filter((c) => c.isWifi);
     const wiredClients = snap.clients.filter((c) => !c.isWifi);
     const hs = snap.hotspotSummary;
@@ -89,7 +225,7 @@ export const dashboardView = {
         <div>Upstream SSID: <a href="#wifi-client" data-go="wifi-client">${esc(snap.publicNet.ssid)}</a></div>
       `;
 
-    container.innerHTML = `
+    return `
       ${hs.anyApOutOfSync ? `
         <div class="banner warn">
           ${icon('alert')}
@@ -255,7 +391,7 @@ export const dashboardView = {
       </div>
 
       <!-- Compact Telemetry Row -->
-      <div class="grid-4">
+      <div class="grid-4" style="margin-bottom:18px;">
         <div class="metric-card">
           <div class="metric-label">Memory Used</div>
           <div class="metric-val">${snap.system.memUsedPct}%</div>
@@ -280,15 +416,18 @@ export const dashboardView = {
         </div>
       </div>
     `;
+  },
 
-    container.querySelector('#dash-refresh')?.addEventListener('click', refresh);
-    container.querySelectorAll('[data-iptab]').forEach((btn) => {
+  bindTopEvents(topEl, state, { refresh }) {
+    topEl.querySelector('#dash-refresh')?.addEventListener('click', refresh);
+    topEl.querySelectorAll('[data-iptab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         ipTab = btn.dataset.iptab;
-        this.render(container, state, { refresh });
+        topEl.innerHTML = this.renderTop(state.snapshot);
+        this.bindTopEvents(topEl, state, { refresh });
       });
     });
-    container.querySelectorAll('[data-go]').forEach((el) => {
+    topEl.querySelectorAll('[data-go]').forEach((el) => {
       el.addEventListener('click', (e) => {
         e.preventDefault();
         navigate(el.dataset.go);
@@ -296,7 +435,82 @@ export const dashboardView = {
     });
   },
 
+  render(container, state, ctx) {
+    this.cleanup();
+    const snap = state.snapshot;
+    if (!snap) {
+      container.innerHTML = `<div class="card"><div class="card-body">Loading live router status from OpenWrt…</div></div>`;
+      return;
+    }
+
+    const devs = Object.values(snap.netDevs || {}).filter((d) => d && d.name && d.name !== 'lo');
+    if (!selectedDev || !devs.some((d) => d.name === selectedDev)) {
+      selectedDev = devs.find((d) => d.name === snap.sta?.ifname && d.up)?.name ||
+                    devs.find((d) => d.name === snap.publicNet?.iface)?.name ||
+                    devs.find((d) => d.name === 'br-lan')?.name ||
+                    devs[0]?.name || 'br-lan';
+    }
+
+    container.innerHTML = `
+      <div id="dash-top-mount">${this.renderTop(snap)}</div>
+
+      <!-- Live Interface Throughput (Moved from Data Usage) -->
+      <div class="card" id="dash-rt-card">
+        <div class="card-header">
+          <div class="card-title">${icon('chart')} Live Interface Throughput</div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <label for="dash-rt-dev" style="margin:0; font-size:0.8rem; opacity:0.9;">Device:</label>
+            <select id="dash-rt-dev" style="width:auto; min-width:170px; padding:4px 8px; font-size:0.82rem;">
+              ${devs.map((d) => `<option value="${esc(d.name)}" ${d.name === selectedDev ? 'selected' : ''}>${esc(dashDevLabel(d.name, snap))}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="card-body">
+          <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
+            <div><span class="pill accent">RX Download</span> <strong class="mono" id="dash-rt-rx">—</strong></div>
+            <div><span class="pill warn">TX Upload</span> <strong class="mono" id="dash-rt-tx">—</strong></div>
+          </div>
+          <div class="chart-wrap" id="dash-rt-chart">
+            <div style="padding:42px 0; text-align:center; color:var(--text-dim);">Loading live samples for <code>${esc(selectedDev)}</code>…</div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const topMount = container.querySelector('#dash-top-mount');
+    if (topMount) this.bindTopEvents(topMount, state, ctx);
+
+    const fetchChart = async () => {
+      try {
+        const res = await getRealtimeStats('interface', selectedDev);
+        const rates = buildRates(res?.result ?? []);
+        const chartEl = container.querySelector('#dash-rt-chart');
+        const rxEl = container.querySelector('#dash-rt-rx');
+        const txEl = container.querySelector('#dash-rt-tx');
+        if (chartEl) chartEl.innerHTML = renderTrafficSvg(rates);
+        const last = rates[rates.length - 1];
+        if (rxEl) rxEl.textContent = last ? fmtRate(last.rx) : '0 bps';
+        if (txEl) txEl.textContent = last ? fmtRate(last.tx) : '0 bps';
+      } catch { /* ignore transient error */ }
+    };
+
+    container.querySelector('#dash-rt-dev')?.addEventListener('change', (e) => {
+      selectedDev = e.target.value;
+      fetchChart();
+    });
+
+    fetchChart();
+    rtPollHandle = setInterval(fetchChart, 2500);
+  },
+
   onUpdate(container, state, ctx) {
-    this.render(container, state, ctx);
+    if (!state?.snapshot) return;
+    const topMount = container.querySelector('#dash-top-mount');
+    if (topMount) {
+      topMount.innerHTML = this.renderTop(state.snapshot);
+      this.bindTopEvents(topMount, state, ctx);
+    } else {
+      this.render(container, state, ctx);
+    }
   }
 };

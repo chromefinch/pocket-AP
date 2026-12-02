@@ -4,10 +4,9 @@
 // with zero-dependency SVG live throughput graphs via luci.getRealtimeStats.
 
 import { esc, icon, fmtBytes, fmtRate, fmtUptime, renderSignalBars } from '../utils/dom.js';
-import { getRealtimeStats, getRfStats, getDestinations, resetDestinations, setDnsLogEnabled } from '../api/openwrt.js';
+import { getRfStats, getDestinations, resetDestinations, setDnsLogEnabled } from '../api/openwrt.js';
 import { pushToast } from '../state/store.js';
 
-let selectedDev = '';
 let clientSort = 'live'; // 'live' | 'total' | 'snr' | 'phy'
 let destLimit = 10;      // Top X destinations (default 10)
 let destMode = 'both';   // 'both' | 'app' | 'ip'
@@ -418,48 +417,6 @@ function snrQuality(snr) {
   if (snr >= 20) return { label: 'Good', cls: 'good' };
   if (snr >= 12) return { label: 'Fair', cls: 'warn' };
   return { label: 'Poor', cls: 'crit' };
-}
-
-function buildRates(points) {
-  // luci.getRealtimeStats returns [[timestamp, rx_bytes, rx_pkts, tx_bytes, tx_pkts], ...]
-  if (!Array.isArray(points) || points.length < 2) return [];
-  const rates = [];
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1];
-    const cur = points[i];
-    const dt = Math.max(1, Number(cur[0]) - Number(prev[0]));
-    const rx = Math.max(0, (Number(cur[1]) - Number(prev[1])) / dt);
-    const tx = Math.max(0, (Number(cur[3]) - Number(prev[3])) / dt);
-    rates.push({ t: Number(cur[0]), rx, tx });
-  }
-  return rates;
-}
-
-function renderTrafficSvg(rates) {
-  if (!rates.length) {
-    return `<div style="padding:42px 0; text-align:center; color:var(--text-dim);">Waiting for realtime traffic samples…</div>`;
-  }
-  const W = 720, H = 200, padL = 12, padR = 12, padT = 14, padB = 22;
-  const maxVal = Math.max(12500, ...rates.map((r) => Math.max(r.rx, r.tx))) * 1.12;
-  const xAt = (i) => padL + (i / Math.max(1, rates.length - 1)) * (W - padL - padR);
-  const yAt = (v) => padT + (1 - v / maxVal) * (H - padT - padB);
-
-  const rxLine = rates.map((r, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(r.rx).toFixed(1)}`).join(' ');
-  const txLine = rates.map((r, i) => `${i === 0 ? 'M' : 'L'}${xAt(i).toFixed(1)},${yAt(r.tx).toFixed(1)}`).join(' ');
-  const baseY = (H - padB).toFixed(1);
-  const rxArea = `${rxLine} L${xAt(rates.length - 1).toFixed(1)},${baseY} L${xAt(0).toFixed(1)},${baseY} Z`;
-
-  return `
-    <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Live interface throughput">
-      <line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="4 4"/>
-      <line x1="${padL}" y1="${((padT + H - padB) / 2).toFixed(1)}" x2="${W - padR}" y2="${((padT + H - padB) / 2).toFixed(1)}" stroke="var(--border)" stroke-dasharray="4 4"/>
-      <line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="var(--border-strong)"/>
-      <path d="${rxArea}" fill="var(--accent-soft)"/>
-      <path d="${rxLine}" fill="none" stroke="var(--accent)" stroke-width="2.4"/>
-      <path d="${txLine}" fill="none" stroke="var(--warn)" stroke-width="2" stroke-dasharray="5 3"/>
-      <text x="${padL + 4}" y="${padT + 12}" fill="var(--text-dim)" font-size="11" font-family="var(--font-mono)">Peak: ${esc(fmtRate(maxVal))}</text>
-    </svg>
-  `;
 }
 
 function computeRfModel(rf, snap) {
@@ -1588,14 +1545,6 @@ export const dataUsageView = {
       return;
     }
 
-    const devs = Object.values(snap.netDevs || {}).filter((d) => d && d.name && d.name !== 'lo');
-    if (!selectedDev || !devs.some((d) => d.name === selectedDev)) {
-      selectedDev = devs.find((d) => d.name === snap.sta?.ifname && d.up)?.name ||
-                    devs.find((d) => d.name === snap.publicNet?.iface)?.name ||
-                    devs.find((d) => d.name === 'br-lan')?.name ||
-                    devs[0]?.name || 'br-lan';
-    }
-
     container.innerHTML = `
       <div id="du-rf-uplink">
         <div class="card">
@@ -1671,32 +1620,6 @@ export const dataUsageView = {
 
       <div class="card">
         <div class="card-header">
-          <div class="card-title">${icon('chart')} Live Interface Throughput</div>
-          <div style="display:flex; gap:8px; align-items:center;">
-            <label for="du-dev" style="margin:0; font-size:0.8rem; opacity:0.9;">Device:</label>
-            <select id="du-dev" style="width:auto; min-width:170px; padding:4px 8px; font-size:0.82rem;">
-              ${devs.map((d) => {
-                const role = devRoleLabel(d.name, snap, latestRf);
-                const label = role ? `${d.name} (${role})` : `${d.name} (${d.up ? 'up' : 'down'})`;
-                return `<option value="${esc(d.name)}" ${d.name === selectedDev ? 'selected' : ''}>${esc(label)}</option>`;
-              }).join('')}
-            </select>
-          </div>
-        </div>
-        <div class="card-body">
-          <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
-            <div><span class="pill accent">RX Download</span> <strong class="mono" id="du-rx-now">—</strong></div>
-            <div><span class="pill warn">TX Upload</span> <strong class="mono" id="du-tx-now">—</strong></div>
-            <div id="du-ceiling-badge" style="margin-left:auto;"></div>
-          </div>
-          <div class="chart-wrap" id="du-chart">
-            <div style="padding:42px 0; text-align:center; color:var(--text-dim);">Loading live samples for <code>${esc(selectedDev)}</code>…</div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
           <div class="card-title">${icon('network')} Cumulative Session Transfer (Since Boot)</div>
         </div>
         <div class="card-body">
@@ -1749,19 +1672,6 @@ export const dataUsageView = {
         hotspotEl.innerHTML = renderHotspotClientsCard(model);
         bindHotspotControls();
       }
-
-      // Show RF ceiling badge next to chart pills when selected device is a STA interface
-      const ceilEl = container.querySelector('#du-ceiling-badge');
-      if (ceilEl) {
-        const matchedSta = model.staList.find((s) => s.ifname === selectedDev && s.station);
-        if (matchedSta?.station?.expected_throughput_mbps) {
-          ceilEl.innerHTML = `<span class="pill info">RF Expected Ceiling: <strong class="mono">${esc(fmtMbps(matchedSta.station.expected_throughput_mbps))}</strong></span>`;
-        } else if (matchedSta?.station?.tx_bitrate_mbps) {
-          ceilEl.innerHTML = `<span class="pill info">RF PHY Rate: <strong class="mono">${esc(fmtMbps(matchedSta.station.tx_bitrate_mbps))}</strong></span>`;
-        } else {
-          ceilEl.innerHTML = '';
-        }
-      }
     };
 
     const renderDestPanel = (destData) => {
@@ -1795,22 +1705,10 @@ export const dataUsageView = {
         .catch(() => {});
 
     const fetchAll = async () => {
-      const [rtRes, rfRes, destRes] = await Promise.all([
-        getRealtimeStats('interface', selectedDev).catch(() => null),
+      const [rfRes, destRes] = await Promise.all([
         getRfStats().catch(() => null),
         getDestinations(Math.max(destLimit, 50), destIncludeLocal).catch(() => null)
       ]);
-
-      if (rtRes) {
-        const rates = buildRates(rtRes?.result ?? []);
-        const chartEl = container.querySelector('#du-chart');
-        const rxEl = container.querySelector('#du-rx-now');
-        const txEl = container.querySelector('#du-tx-now');
-        if (chartEl) chartEl.innerHTML = renderTrafficSvg(rates);
-        const last = rates[rates.length - 1];
-        if (rxEl) rxEl.textContent = last ? fmtRate(last.rx) : '0 bps';
-        if (txEl) txEl.textContent = last ? fmtRate(last.tx) : '0 bps';
-      }
 
       if (rfRes) {
         latestRf = rfRes;
@@ -1876,22 +1774,6 @@ export const dataUsageView = {
       } finally {
         if (btn) btn.disabled = false;
       }
-    });
-
-    container.querySelector('#du-dev')?.addEventListener('change', (e) => {
-      selectedDev = e.target.value;
-      // Fetch just realtime stats immediately on device switch
-      getRealtimeStats('interface', selectedDev).then((rtRes) => {
-        const rates = buildRates(rtRes?.result ?? []);
-        const chartEl = container.querySelector('#du-chart');
-        const rxEl = container.querySelector('#du-rx-now');
-        const txEl = container.querySelector('#du-tx-now');
-        if (chartEl) chartEl.innerHTML = renderTrafficSvg(rates);
-        const last = rates[rates.length - 1];
-        if (rxEl) rxEl.textContent = last ? fmtRate(last.rx) : '0 bps';
-        if (txEl) txEl.textContent = last ? fmtRate(last.tx) : '0 bps';
-        if (latestRf && lastModel) renderRfPanels(latestRf, true);
-      }).catch(() => {});
     });
 
     fetchAll();
