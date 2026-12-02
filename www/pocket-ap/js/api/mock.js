@@ -197,6 +197,7 @@ export function mockUbusCall(object, method, params = {}) {
       return {
         ts: Math.floor(Date.now() / 1000),
         uptime_sec: uptimeSec,
+        hosts: { total: 4 + (tick % 6 === 0 ? 1 : 0), wifi: 3, wired: 1 + (tick % 6 === 0 ? 1 : 0) },
         sta: [
           {
             ifname: 'phy1-sta0',

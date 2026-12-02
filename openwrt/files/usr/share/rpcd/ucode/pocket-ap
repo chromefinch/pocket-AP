@@ -868,6 +868,44 @@ function readStations(ifname, noiseDbm) {
 	return readStationsFallback(ifname, noiseDbm);
 }
 
+function readActiveHosts(apList) {
+	let wifiMacs = {};
+	let allMacs = {};
+
+	for (let ap in apList) {
+		for (let st in (ap.stations ?? [])) {
+			if (st.mac) {
+				let m = uc(st.mac);
+				wifiMacs[m] = true;
+				allMacs[m] = true;
+			}
+		}
+	}
+
+	let arpRaw = readfile('/proc/net/arp');
+	if (arpRaw) {
+		let lines = split(arpRaw, '\n');
+		for (let i = 1; i < length(lines); i++) {
+			let line = trim(lines[i]);
+			if (!length(line)) continue;
+			let cols = split(line, /\s+/);
+			if (length(cols) < 6) continue;
+			let flags = cols[2];
+			let mac = uc(cols[3]);
+			let dev = cols[5];
+			if (flags == '0x0' || mac == '00:00:00:00:00:00') continue;
+			if (dev == 'br-lan' || substr(dev, 0, 3) == 'lan') {
+				allMacs[mac] = true;
+			}
+		}
+	}
+
+	let wifi = length(keys(wifiMacs));
+	let total = length(keys(allMacs));
+	let wired = total > wifi ? (total - wifi) : 0;
+	return { total, wifi, wired };
+}
+
 function readRfStats() {
 	let uptimeSec = readUptimeSec();
 	let ts = time();
@@ -913,6 +951,7 @@ function readRfStats() {
 	return {
 		ts,
 		uptime_sec: uptimeSec,
+		hosts: readActiveHosts(apList),
 		sta: staList,
 		ap: apList
 	};

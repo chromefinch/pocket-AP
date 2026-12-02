@@ -15,6 +15,228 @@ let latestRf = null;
 // Rolling previous samples for passive delta calculations (zero RF probing)
 let prevSample = null; // { uptimeSec, fetchedMs, staSysfs: {}, staStats: {}, apSysfs: {}, clients: {} }
 let staDropTracker = {}; // ifname -> { lastConnected: number, drops: number, lastDropAt: number }
+let staRetryRing = {}; // ifname -> Array<{ mac, tx_packets, tx_retries, tx_failed }> (7 samples = 6 intervals ≈ 15s)
+const RETRY_RING_SAMPLES = 7;
+const RETRY_MIN_PKTS = 30;
+
+// Bounded UniFi TX retry ratio: strictly 0–100%
+function boundedRetryPct(retries, pkts) {
+  const r = Math.max(0, Number(retries || 0));
+  const p = Math.max(0, Number(pkts || 0));
+  const denom = p + r;
+  return denom > 0 ? (r / denom) * 100 : 0;
+}
+
+// Rolling UniFi-style RF & host-count timeline history (72 samples ≈ 3 min @ 2.5s)
+const RF_HIST_KEY = 'pocket_ap_rf_hist_v2';
+const RF_HIST_MAX = 72;
+const RF_HIST_MAX_AGE_MS = 10 * 60 * 1000;
+let rfHistory = loadRfHistory(); // { [ifname]: Array<sample> }
+
+function loadRfHistory() {
+  try {
+    const raw = sessionStorage.getItem(RF_HIST_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const cutoff = Date.now() - RF_HIST_MAX_AGE_MS;
+    const clean = {};
+    for (const [k, arr] of Object.entries(parsed)) {
+      if (Array.isArray(arr)) {
+        clean[k] = arr.filter((p) => p && Number(p.t) >= cutoff).slice(-RF_HIST_MAX);
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveRfHistory() {
+  try {
+    sessionStorage.setItem(RF_HIST_KEY, JSON.stringify(rfHistory));
+  } catch { /* ignore quota errors */ }
+}
+
+function fmtSpan(firstMs, lastMs) {
+  const sec = Math.max(0, Math.round((lastMs - firstMs) / 1000));
+  if (sec < 5) return 'Live';
+  if (sec < 60) return `-${sec}s → Now`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `-${m}m ${s}s → Now` : `-${m}m → Now`;
+}
+
+// Midpoint quadratic Bezier path — silky UniFi smoothness with zero overshoot
+function buildSmoothPath(coords) {
+  if (!coords.length) return '';
+  if (coords.length === 1) return `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  if (coords.length === 2) {
+    return `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)} L${coords[1].x.toFixed(1)},${coords[1].y.toFixed(1)}`;
+  }
+  let d = `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  for (let i = 1; i < coords.length - 1; i++) {
+    const mx = (coords[i].x + coords[i + 1].x) / 2;
+    const my = (coords[i].y + coords[i + 1].y) / 2;
+    d += ` Q${coords[i].x.toFixed(1)},${coords[i].y.toFixed(1)} ${mx.toFixed(1)},${my.toFixed(1)}`;
+  }
+  const last = coords[coords.length - 1];
+  d += ` L${last.x.toFixed(1)},${last.y.toFixed(1)}`;
+  return d;
+}
+
+// Clean step-line path for integer Host Count over time
+function buildStepPath(coords) {
+  if (!coords.length) return '';
+  let d = `M${coords[0].x.toFixed(1)},${coords[0].y.toFixed(1)}`;
+  for (let i = 1; i < coords.length; i++) {
+    d += ` H${coords[i].x.toFixed(1)} V${coords[i].y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function renderUnifiChart({
+  id,
+  height = 76,
+  points = [],
+  series = [],
+  yMin = 0,
+  yMax = 100,
+  yFormat = (v) => String(Math.round(v)),
+  warnLine = null, // { value, label, shadeAbove?: boolean }
+  spikes = null,   // { values: number[], color: string, maxVal?: number }
+  hosts = [],
+  legend = [],
+  spanLabel = 'Live',
+  ariaLabel = 'Telemetry chart'
+}) {
+  const nRaw = points.length;
+  if (!nRaw) {
+    return `<div class="rf-spark-wrap"><div style="height:${height}px; display:grid; place-items:center; color:var(--text-dim); font-size:0.75rem;">Collecting samples…</div></div>`;
+  }
+
+  // Duplicate single initial sample so chart renders a crisp baseline immediately on first poll
+  const dup = nRaw === 1;
+  const n = dup ? 2 : nRaw;
+  const normArr = (arr) => (dup ? [arr[0], arr[0]] : arr);
+
+  const W = 360;
+  const H = height;
+  const padL = 32;
+  const padR = 26;
+  const padT = 8;
+  const padB = 10;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baseY = padT + plotH;
+
+  const span = Math.max(0.001, yMax - yMin);
+  const xAt = (i) => padL + (i / Math.max(1, n - 1)) * plotW;
+  const yAt = (v) => {
+    const clamped = Math.min(yMax, Math.max(yMin, Number(v || 0)));
+    return padT + (1 - (clamped - yMin) / span) * plotH;
+  };
+
+  // Secondary right-hand Y-axis for Host Count
+  const hostVals = normArr(hosts.length ? hosts : new Array(nRaw).fill(0));
+  const maxHost = Math.max(2, ...hostVals.map((h) => Number(h || 0)));
+  const hostAxisMax = Math.max(4, maxHost + 1);
+  const yHost = (h) => padT + (1 - Math.min(hostAxisMax, Math.max(0, Number(h || 0))) / hostAxisMax) * plotH;
+
+  const defs = [];
+  const layers = [];
+
+  // Optional UniFi severity zone tint above warning threshold
+  if (warnLine && warnLine.value >= yMin && warnLine.value <= yMax) {
+    const wy = yAt(warnLine.value);
+    if (warnLine.shadeAbove) {
+      layers.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${Math.max(0, wy - padT).toFixed(1)}" fill="var(--warn-soft)" opacity="0.55"/>`);
+    }
+    layers.push(`<line x1="${padL}" y1="${wy.toFixed(1)}" x2="${W - padR}" y2="${wy.toFixed(1)}" stroke="var(--warn)" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>`);
+    if (warnLine.label) {
+      layers.push(`<text x="${padL + 3}" y="${Math.max(padT + 8, wy - 2).toFixed(1)}" fill="var(--warn)" font-size="8.5" font-family="var(--font-mono)" opacity="0.9">${esc(warnLine.label)}</text>`);
+    }
+  }
+
+  // Subtle horizontal reference gridlines
+  const midY = (padT + baseY) / 2;
+  layers.push(`<line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="2 3"/>`);
+  layers.push(`<line x1="${padL}" y1="${midY.toFixed(1)}" x2="${W - padR}" y2="${midY.toFixed(1)}" stroke="var(--border)" stroke-dasharray="2 3"/>`);
+  layers.push(`<line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="var(--border-strong)"/>`);
+
+  // Left Y-axis labels (primary metric)
+  layers.push(`<text x="${padL - 4}" y="${padT + 7}" text-anchor="end" fill="var(--text-dim)" font-size="8.5" font-family="var(--font-mono)">${esc(yFormat(yMax))}</text>`);
+  layers.push(`<text x="${padL - 4}" y="${baseY}" text-anchor="end" fill="var(--text-dim)" font-size="8.5" font-family="var(--font-mono)">${esc(yFormat(yMin))}</text>`);
+
+  // Right Y-axis labels (Host Count scale)
+  layers.push(`<text x="${W - padR + 4}" y="${padT + 7}" text-anchor="start" fill="var(--info)" font-size="8.5" font-family="var(--font-mono)" opacity="0.85">${hostAxisMax}h</text>`);
+  layers.push(`<text x="${W - padR + 4}" y="${baseY}" text-anchor="start" fill="var(--info)" font-size="8.5" font-family="var(--font-mono)" opacity="0.65">0h</text>`);
+
+  // Primary & secondary metric series
+  series.forEach((s, idx) => {
+    const vals = normArr(s.values);
+    const coords = vals.map((v, i) => ({ x: xAt(i), y: yAt(v) }));
+    const pathD = s.step ? buildStepPath(coords) : (s.smooth !== false ? buildSmoothPath(coords) : coords.map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' '));
+    if (s.fill) {
+      const gid = `${id}-g${idx}`;
+      defs.push(`
+        <linearGradient id="${esc(gid)}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${s.color}" stop-opacity="${s.fillOpacity ?? 0.28}"/>
+          <stop offset="100%" stop-color="${s.color}" stop-opacity="0.02"/>
+        </linearGradient>
+      `);
+      const areaD = `${pathD} L${coords[coords.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${coords[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+      layers.push(`<path d="${areaD}" fill="url(#${esc(gid)})"/>`);
+    }
+    layers.push(`<path d="${pathD}" fill="none" stroke="${s.color}" stroke-width="${s.width ?? 2}" stroke-linecap="round" stroke-linejoin="round"${s.dashed ? ` stroke-dasharray="${s.dashed}"` : ''}${s.opacity != null ? ` opacity="${s.opacity}"` : ''}/>`);
+    if (s.dot !== false) {
+      const end = coords[coords.length - 1];
+      layers.push(`<circle cx="${end.x.toFixed(1)}" cy="${end.y.toFixed(1)}" r="3.2" fill="${s.color}" stroke="var(--surface)" stroke-width="1.4"/>`);
+    }
+  });
+
+  // Optional burst spike ticks (e.g. TX Failed bursts or AP Drop notches)
+  if (spikes && Array.isArray(spikes.values)) {
+    const sVals = normArr(spikes.values);
+    const sMax = Math.max(1, spikes.maxVal ?? Math.max(...sVals));
+    const barW = Math.max(2.5, Math.min(6, plotW / Math.max(12, n) * 0.55));
+    sVals.forEach((v, i) => {
+      if (!v || v <= 0) return;
+      const h = spikes.fullHeight ? plotH : Math.max(6, (Math.min(v, sMax) / sMax) * (plotH * 0.72));
+      const x = xAt(i) - barW / 2;
+      const y = baseY - h;
+      layers.push(`<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="${spikes.color}" opacity="0.88"/>`);
+    });
+  }
+
+  // Host Count correlated overlay (step line on secondary right axis)
+  const hostCoords = hostVals.map((h, i) => ({ x: xAt(i), y: yHost(h) }));
+  const hostPath = buildStepPath(hostCoords);
+  if (hosts.length) {
+    const hEnd = hostCoords[hostCoords.length - 1];
+    layers.push(`<path d="${hostPath}" fill="none" stroke="var(--info)" stroke-width="1.45" stroke-dasharray="3 2.5" stroke-linejoin="round" opacity="0.9"/>`);
+    layers.push(`<circle cx="${hEnd.x.toFixed(1)}" cy="${hEnd.y.toFixed(1)}" r="2.6" fill="var(--info)" stroke="var(--surface)" stroke-width="1.2"/>`);
+  }
+
+  const legendHtml = legend.map((l) => `
+    <span class="rf-legend-dot${l.dashed ? ' dashed' : ''}">
+      <i style="background:${l.color};"></i>${esc(l.label)}
+    </span>
+  `).join('');
+
+  return `
+    <div class="rf-spark-wrap">
+      <svg class="rf-spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(ariaLabel)}">
+        ${defs.length ? `<defs>${defs.join('')}</defs>` : ''}
+        ${layers.join('')}
+      </svg>
+      <div class="rf-spark-legend">
+        <span class="rf-legend-items">${legendHtml}</span>
+        <span>${esc(spanLabel)}</span>
+      </div>
+    </div>
+  `;
+}
 
 function deltaPos(cur, prev) {
   const c = Number(cur || 0);
@@ -127,26 +349,51 @@ function computeRfModel(rf, snap) {
 
     let liveRetryPct = null;
     let cumRetryPct = null;
+    let winTxPkts = 0;
     let failedDelta = 0;
     let beaconLossDelta = 0;
 
     if (st) {
-      cumRetryPct = st.tx_packets > 0 ? (st.tx_retries / st.tx_packets) * 100 : 0;
+      cumRetryPct = boundedRetryPct(st.tx_retries, st.tx_packets);
       if (prevSt && prevSt.mac === st.mac) {
-        const dPkts = deltaPos(st.tx_packets, prevSt.tx_packets);
-        const dRet = deltaPos(st.tx_retries, prevSt.tx_retries);
         failedDelta = deltaPos(st.tx_failed, prevSt.tx_failed);
         beaconLossDelta = deltaPos(st.beacon_loss, prevSt.beacon_loss);
-        if (dPkts >= 5) {
-          liveRetryPct = (dRet / dPkts) * 100;
+      }
+
+      // Rolling 15-second (6-interval) packet/retry ring buffer to smooth MCU stat batching
+      let ring = staRetryRing[iface.ifname] || [];
+      const lastRing = ring[ring.length - 1];
+      if (!lastRing || lastRing.mac !== st.mac || st.tx_packets < lastRing.tx_packets) {
+        ring = [];
+      }
+      ring.push({
+        mac: st.mac,
+        tx_packets: st.tx_packets || 0,
+        tx_retries: st.tx_retries || 0,
+        tx_failed: st.tx_failed || 0
+      });
+      if (ring.length > RETRY_RING_SAMPLES) {
+        ring.splice(0, ring.length - RETRY_RING_SAMPLES);
+      }
+      staRetryRing[iface.ifname] = ring;
+
+      if (ring.length >= 2) {
+        const oldest = ring[0];
+        const newest = ring[ring.length - 1];
+        winTxPkts = deltaPos(newest.tx_packets, oldest.tx_packets);
+        const winRet = deltaPos(newest.tx_retries, oldest.tx_retries);
+        if (winTxPkts >= RETRY_MIN_PKTS) {
+          liveRetryPct = boundedRetryPct(winRet, winTxPkts);
         }
       }
 
       // Track live link resets while user has page open
       const tr = staDropTracker[iface.ifname] || { lastConnected: st.connected_time, drops: 0, lastDropAt: 0 };
+      let droppedNow = false;
       if (st.connected_time + 5 < tr.lastConnected) {
         tr.drops += 1;
         tr.lastDropAt = nowMs;
+        droppedNow = true;
       }
       tr.lastConnected = st.connected_time;
       staDropTracker[iface.ifname] = tr;
@@ -158,6 +405,8 @@ function computeRfModel(rf, snap) {
         tx_failed: st.tx_failed,
         beacon_loss: st.beacon_loss
       };
+
+      iface._droppedNow = droppedNow;
     }
 
     nextSample.staSysfs[iface.ifname] = {
@@ -185,6 +434,7 @@ function computeRfModel(rf, snap) {
       rxDropDelta,
       liveRetryPct,
       cumRetryPct,
+      winTxPkts,
       failedDelta,
       beaconLossDelta,
       sessionDrops: staDropTracker[iface.ifname]?.drops || 0
@@ -220,11 +470,11 @@ function computeRfModel(rf, snap) {
       const totalBps = (downBps != null && upBps != null) ? (downBps + upBps) : null;
 
       let liveRetryPct = null;
-      const cumRetryPct = st.tx_packets > 0 ? (st.tx_retries / st.tx_packets) * 100 : 0;
+      const cumRetryPct = boundedRetryPct(st.tx_retries, st.tx_packets);
       if (prevC) {
         const dPkts = deltaPos(st.tx_packets, prevC.tx_packets);
         const dRet = deltaPos(st.tx_retries, prevC.tx_retries);
-        if (dPkts >= 5) liveRetryPct = (dRet / dPkts) * 100;
+        if (dPkts >= 15) liveRetryPct = boundedRetryPct(dRet, dPkts);
       }
 
       nextSample.clients[key] = {
@@ -286,7 +536,52 @@ function computeRfModel(rf, snap) {
 
   prevSample = nextSample;
 
-  return { uptimeSec, hasDelta: dt != null, staList, apList, allClients };
+  // Compute live active host count (prefers passive kernel /proc/net/arp + nl80211 from rf_stats)
+  const wifiCount = allClients.length;
+  const fallbackTotal = Math.max(wifiCount, snap?.clients?.length || 0);
+  const hosts = rf?.hosts
+    ? {
+        total: Number(rf.hosts.total ?? fallbackTotal),
+        wifi: Number(rf.hosts.wifi ?? wifiCount),
+        wired: Number(rf.hosts.wired ?? Math.max(0, Number(rf.hosts.total ?? fallbackTotal) - Number(rf.hosts.wifi ?? wifiCount)))
+      }
+    : {
+        total: fallbackTotal,
+        wifi: wifiCount,
+        wired: Math.max(0, fallbackTotal - wifiCount)
+      };
+
+  // Append rolling history point for each associated STA interface
+  let histDirty = false;
+  for (const sta of staList) {
+    if (!sta.station) continue;
+    const st = sta.station;
+    const arr = (rfHistory[sta.ifname] = rfHistory[sta.ifname] || []);
+    const ceilingMbps = st.expected_throughput_mbps || (st.tx_bitrate_mbps ? st.tx_bitrate_mbps * 0.55 : 0);
+    const rxMbps = sta.rxBps != null ? (sta.rxBps * 8) / 1e6 : 0;
+    const txMbps = sta.txBps != null ? (sta.txBps * 8) / 1e6 : 0;
+    const retryPct = sta.liveRetryPct != null ? sta.liveRetryPct : (sta.cumRetryPct ?? 0);
+    arr.push({
+      t: nowMs,
+      ceilingMbps: Number(ceilingMbps || 0),
+      actualMbps: rxMbps + txMbps,
+      rxMbps,
+      txMbps,
+      snrDb: sta.snrDb != null ? Number(sta.snrDb) : null,
+      busyPct: sta.channel_busy_pct != null ? Number(sta.channel_busy_pct) : null,
+      connectedTime: Number(st.connected_time || 0),
+      dropped: !!sta._droppedNow,
+      retryPct: Number(retryPct || 0),
+      failedDelta: Number(sta.failedDelta || 0),
+      hosts: hosts.total,
+      wifiHosts: hosts.wifi
+    });
+    if (arr.length > RF_HIST_MAX) arr.splice(0, arr.length - RF_HIST_MAX);
+    histDirty = true;
+  }
+  if (histDirty) saveRfHistory();
+
+  return { uptimeSec, hasDelta: dt != null, hosts, staList, apList, allClients };
 }
 
 function renderHotelUplinkCard(model, snap) {
@@ -313,6 +608,12 @@ function renderHotelUplinkCard(model, snap) {
   }
 
   const st = sta.station;
+  const hist = rfHistory[sta.ifname] || [];
+  const hostSeries = hist.map((p) => p.hosts);
+  const spanLabel = hist.length >= 2 ? fmtSpan(hist[0].t, hist[hist.length - 1].t) : 'Live';
+  const curHosts = model.hosts?.total ?? 0;
+  const hostSummary = `${curHosts} host${curHosts === 1 ? '' : 's'} (${model.hosts?.wifi ?? 0} Wi-Fi · ${model.hosts?.wired ?? 0} wired)`;
+
   const ceilingMbps = st.expected_throughput_mbps || (st.tx_bitrate_mbps ? st.tx_bitrate_mbps * 0.55 : null);
   const actualMbps = sta.totalBps != null ? (sta.totalBps * 8) / 1e6 : null;
   const utilPct = (actualMbps != null && ceilingMbps && ceilingMbps > 0)
@@ -320,8 +621,14 @@ function renderHotelUplinkCard(model, snap) {
     : 0;
 
   const retryPct = sta.liveRetryPct != null ? sta.liveRetryPct : (sta.cumRetryPct ?? 0);
-  const retryCls = retryPct >= 25 || sta.failedDelta > 0 ? 'crit' : retryPct >= 10 ? 'warn' : 'good';
+  const retryCls = (retryPct >= 25 || (sta.failedDelta >= 10 && retryPct >= 15))
+    ? 'crit'
+    : (retryPct >= 10 || sta.failedDelta > 0)
+      ? 'warn'
+      : 'good';
+  const retryColor = retryCls === 'crit' ? 'var(--crit)' : retryCls === 'warn' ? 'var(--warn)' : 'var(--accent)';
   const snrQ = snrQuality(sta.snrDb);
+  const snrColor = snrQ.cls === 'crit' ? 'var(--crit)' : snrQ.cls === 'warn' ? 'var(--warn)' : 'var(--good)';
 
   // Bottleneck diagnosis (Metric #1 + #5)
   let ceilingDiag = 'Sampling live byte deltas…';
@@ -379,6 +686,134 @@ function renderHotelUplinkCard(model, snap) {
     sta.width_mhz ? `${sta.width_mhz} MHz` : ''
   ].filter(Boolean).join(' · ');
 
+  // ---- Chart 1: RF Ceiling vs Actual Load + Hosts ----
+  const ceilVals = hist.map((p) => p.ceilingMbps || 0);
+  const actVals = hist.map((p) => p.actualMbps || 0);
+  const ceilYMax = Math.max(20, ...ceilVals, ...actVals) * 1.15;
+  const chart1Html = renderUnifiChart({
+    id: 'rf-ceil',
+    height: 76,
+    points: hist,
+    yMin: 0,
+    yMax: ceilYMax,
+    yFormat: (v) => `${Math.round(v)}M`,
+    series: [
+      { values: ceilVals, color: 'var(--text-dim)', dashed: '4 3', width: 1.5, dot: false, opacity: 0.85 },
+      { values: actVals, color: 'var(--accent)', fill: true, width: 2 }
+    ],
+    hosts: hostSeries,
+    legend: [
+      { label: 'Ceiling', color: 'var(--text-dim)' },
+      { label: 'Load', color: 'var(--accent)' },
+      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
+    ],
+    spanLabel,
+    ariaLabel: 'RF ceiling vs actual throughput and host count'
+  });
+
+  // ---- Chart 2: Signal & SNR + Hosts ----
+  const snrVals = hist.map((p) => (p.snrDb != null ? p.snrDb : 0));
+  const snrYMax = Math.max(50, ...snrVals) + 5;
+  const chart2Html = renderUnifiChart({
+    id: 'rf-snr',
+    height: 76,
+    points: hist,
+    yMin: 0,
+    yMax: snrYMax,
+    yFormat: (v) => `${Math.round(v)}dB`,
+    warnLine: { value: 20, label: '20dB', shadeAbove: false },
+    series: [
+      { values: snrVals, color: snrColor, fill: true, width: 2 }
+    ],
+    hosts: hostSeries,
+    legend: [
+      { label: 'SNR dB', color: snrColor },
+      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
+    ],
+    spanLabel,
+    ariaLabel: 'Uplink SNR and host count over time'
+  });
+
+  // ---- Chart 3: Uplink Stability (Continuity Ribbon + Drop Notches + Hosts) ----
+  const linkUpVals = hist.map((p) => (p.dropped ? 0 : 100));
+  const dropSpikes = hist.map((p) => (p.dropped ? 1 : 0));
+  const chart3Html = renderUnifiChart({
+    id: 'rf-stab',
+    height: 76,
+    points: hist,
+    yMin: 0,
+    yMax: 100,
+    yFormat: (v) => (v >= 90 ? 'UP' : 'DROP'),
+    series: [
+      { values: linkUpVals, color: 'var(--good)', fill: true, fillOpacity: 0.16, width: 2, step: true }
+    ],
+    spikes: { values: dropSpikes, color: 'var(--crit)', maxVal: 1, fullHeight: true },
+    hosts: hostSeries,
+    legend: [
+      { label: 'Associated', color: 'var(--good)' },
+      { label: `Drops (${sta.sessionDrops})`, color: 'var(--crit)' },
+      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
+    ],
+    spanLabel,
+    ariaLabel: 'Uplink stability continuity and host count over time'
+  });
+
+  // ---- Chart 4 (UniFi Featured): Contention & Loss (TX Retries % + TX Failed Spikes + Hosts) ----
+  const retryVals = hist.map((p) => p.retryPct || 0);
+  const failedVals = hist.map((p) => p.failedDelta || 0);
+  const retryPeak = retryVals.length ? Math.max(...retryVals) : retryPct;
+  const retryAvg = retryVals.length ? (retryVals.reduce((a, b) => a + b, 0) / retryVals.length) : retryPct;
+  const failedWindowTotal = failedVals.reduce((a, b) => a + b, 0);
+  const retryYMax = Math.min(100, Math.max(30, Math.ceil((Math.max(retryPeak, 22) * 1.2) / 5) * 5));
+
+  const chart4Html = renderUnifiChart({
+    id: 'rf-retry',
+    height: 112,
+    points: hist,
+    yMin: 0,
+    yMax: retryYMax,
+    yFormat: (v) => `${Math.round(v)}%`,
+    warnLine: { value: 20, label: '20% high', shadeAbove: true },
+    series: [
+      { values: retryVals, color: retryColor, fill: true, fillOpacity: 0.3, width: 2.2 }
+    ],
+    spikes: { values: failedVals, color: 'var(--crit)' },
+    hosts: hostSeries,
+    legend: [
+      { label: 'TX Retries %', color: retryColor },
+      { label: `TX Failed (${failedWindowTotal} recent)`, color: 'var(--crit)' },
+      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
+    ],
+    spanLabel,
+    ariaLabel: 'UniFi-style TX retries, failed frames, and host count over time'
+  });
+
+  // ---- Chart 5: Actual Uplink Bandwidth (RX ↓ + TX ↑ + Hosts) ----
+  const rxVals = hist.map((p) => p.rxMbps || 0);
+  const txVals = hist.map((p) => p.txMbps || 0);
+  const bwYMax = Math.max(1, ...rxVals, ...txVals) * 1.2;
+  const fmtBwTick = (v) => (v >= 10 ? `${Math.round(v)}M` : v >= 1 ? `${v.toFixed(1)}M` : `${Math.round(v * 1000)}K`);
+  const chart5Html = renderUnifiChart({
+    id: 'rf-bw',
+    height: 112,
+    points: hist,
+    yMin: 0,
+    yMax: bwYMax,
+    yFormat: fmtBwTick,
+    series: [
+      { values: rxVals, color: 'var(--accent)', fill: true, fillOpacity: 0.25, width: 2.1 },
+      { values: txVals, color: 'var(--warn)', fill: false, width: 1.7, dot: true }
+    ],
+    hosts: hostSeries,
+    legend: [
+      { label: 'RX ↓', color: 'var(--accent)' },
+      { label: 'TX ↑', color: 'var(--warn)' },
+      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
+    ],
+    spanLabel,
+    ariaLabel: 'Actual uplink RX and TX bandwidth with host count over time'
+  });
+
   return `
     <div class="card">
       <div class="card-header">
@@ -388,92 +823,116 @@ function renderHotelUplinkCard(model, snap) {
           ${sta.ssid ? `<span class="pill">${esc(sta.ssid)}</span>` : ''}
         </div>
         <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+          <span class="pill" title="Active LAN + Wi-Fi hosts correlated on each chart">${esc(hostSummary)}</span>
           ${chMeta ? `<span class="pill">${esc(chMeta)}</span>` : ''}
           <span class="pill ${overallCls}">${esc(overallLabel)}</span>
         </div>
       </div>
       <div class="card-body">
-        <div class="rf-grid-5">
-          <!-- 1. Theoretical Bandwidth Ceiling -->
-          <div class="rf-metric-card">
-            <div class="rf-metric-head">
-              <span class="metric-label" style="margin:0;">1. RF Ceiling</span>
-              <span class="pill accent">${st.expected_throughput_mbps ? 'Expected' : 'PHY'}</span>
+        <div class="rf-bento">
+          <!-- Top Row: 1. RF Ceiling · 2. Signal & SNR · 3. Uplink Stability -->
+          <div class="rf-bento-top">
+            <!-- 1. Theoretical Bandwidth Ceiling -->
+            <div class="rf-metric-card">
+              <div class="rf-metric-head">
+                <span class="metric-label" style="margin:0;">1. RF Ceiling</span>
+                <span class="pill accent">${st.expected_throughput_mbps ? 'Expected' : 'PHY'} · ${utilPct.toFixed(0)}% used</span>
+              </div>
+              <div class="rf-metric-val mono">${esc(st.expected_throughput_mbps ? fmtMbps(st.expected_throughput_mbps) : fmtMbps(st.tx_bitrate_mbps))}</div>
+              <div class="rf-metric-sub">
+                <div>TX: <strong class="mono">${esc(fmtMbps(st.tx_bitrate_mbps))}</strong>${st.tx_bitrate_label ? ` <span class="hint">${esc(st.tx_bitrate_label)}</span>` : ''}</div>
+                <div>RX: <strong class="mono">${esc(fmtMbps(st.rx_bitrate_mbps))}</strong>${st.rx_bitrate_label ? ` <span class="hint">${esc(st.rx_bitrate_label)}</span>` : ''}</div>
+              </div>
+              ${chart1Html}
+              <div class="rf-metric-diag"><span>${esc(ceilingDiag)}</span></div>
             </div>
-            <div class="rf-metric-val mono">${esc(st.expected_throughput_mbps ? fmtMbps(st.expected_throughput_mbps) : fmtMbps(st.tx_bitrate_mbps))}</div>
-            <div class="rf-metric-sub">
-              <div>TX PHY: <strong class="mono">${esc(fmtMbps(st.tx_bitrate_mbps))}</strong>${st.tx_bitrate_label ? ` <span class="hint">${esc(st.tx_bitrate_label)}</span>` : ''}</div>
-              <div>RX PHY: <strong class="mono">${esc(fmtMbps(st.rx_bitrate_mbps))}</strong>${st.rx_bitrate_label ? ` <span class="hint">${esc(st.rx_bitrate_label)}</span>` : ''}</div>
-            </div>
-            <div class="meter" title="Actual throughput vs RF expected ceiling">
-              <div class="meter-fill ${utilPct >= 80 ? 'crit' : utilPct >= 55 ? 'warn' : ''}" style="width:${utilPct.toFixed(1)}%;"></div>
-            </div>
-            <div class="rf-metric-diag">${esc(ceilingDiag)}</div>
-          </div>
 
-          <!-- 2. Noise Floor & SNR -->
-          <div class="rf-metric-card">
-            <div class="rf-metric-head">
-              <span class="metric-label" style="margin:0;">2. Signal &amp; SNR</span>
-              <span class="pill ${snrQ.cls}">${esc(snrQ.label)}</span>
+            <!-- 2. Noise Floor & SNR -->
+            <div class="rf-metric-card">
+              <div class="rf-metric-head">
+                <span class="metric-label" style="margin:0;">2. Signal &amp; SNR</span>
+                <span class="pill ${snrQ.cls}">${esc(snrQ.label)}</span>
+              </div>
+              <div class="rf-metric-val mono" style="display:flex; align-items:center; gap:8px;">
+                ${sta.snrDb != null ? `${Math.round(sta.snrDb)} dB` : (sta.sigAvg != null ? `${Math.round(sta.sigAvg)} dBm` : '—')}
+                ${sta.sigAvg != null ? renderSignalBars(sta.sigAvg) : ''}
+              </div>
+              <div class="rf-metric-sub">
+                <div>Signal avg: <strong class="mono">${sta.sigAvg != null ? `${Math.round(sta.sigAvg)} dBm` : '—'}</strong> · Noise: <strong class="mono">${sta.noiseDbm != null ? `${Math.round(sta.noiseDbm)} dBm` : '—'}</strong></div>
+                <div>Ch busy: <strong class="mono">${sta.channel_busy_pct != null ? `${Number(sta.channel_busy_pct).toFixed(1)}%` : '—'}</strong> <span class="hint">(survey ≥30s)</span></div>
+              </div>
+              ${chart2Html}
+              <div class="rf-metric-diag"><span>${esc(rfDiag)}</span></div>
             </div>
-            <div class="rf-metric-val mono" style="display:flex; align-items:center; gap:8px;">
-              ${sta.snrDb != null ? `${sta.snrDb} dB` : (sta.sigAvg != null ? `${sta.sigAvg} dBm` : '—')}
-              ${sta.sigAvg != null ? renderSignalBars(sta.sigAvg) : ''}
-            </div>
-            <div class="rf-metric-sub">
-              <div>Signal avg: <strong class="mono">${sta.sigAvg != null ? `${Math.round(sta.sigAvg)} dBm` : '—'}</strong> · Noise: <strong class="mono">${sta.noiseDbm != null ? `${Math.round(sta.noiseDbm)} dBm` : '—'}</strong></div>
-              <div>Ch busy: <strong class="mono">${sta.channel_busy_pct != null ? `${Number(sta.channel_busy_pct).toFixed(1)}%` : '—'}</strong> <span class="hint">(survey ≥30s)</span></div>
-            </div>
-            <div class="rf-metric-diag">${esc(rfDiag)}</div>
-          </div>
 
-          <!-- 3. Uplink Stability -->
-          <div class="rf-metric-card">
-            <div class="rf-metric-head">
-              <span class="metric-label" style="margin:0;">3. Uplink Stability</span>
-              <span class="pill ${stabCls}">${esc(stabLabel)}</span>
-            </div>
-            <div class="rf-metric-val mono">${esc(fmtUptime(st.connected_time))}</div>
-            <div class="rf-metric-sub">
-              <div>Router uptime: <strong class="mono">${esc(fmtUptime(model.uptimeSec))}</strong></div>
-              <div>AP BSSID: <span class="mono">${esc(st.mac)}</span> · Idle: <span class="mono">${esc(fmtInactive(st.inactive_time_ms))}</span></div>
-            </div>
-            <div class="rf-metric-diag">${esc(stabDiag)}</div>
-          </div>
-
-          <!-- 4. Packet Loss & Contention -->
-          <div class="rf-metric-card">
-            <div class="rf-metric-head">
-              <span class="metric-label" style="margin:0;">4. Contention &amp; Loss</span>
-              <span class="pill ${retryCls}">${sta.liveRetryPct != null ? 'Live' : 'Session'}</span>
-            </div>
-            <div class="rf-metric-val mono">${retryPct.toFixed(1)}% <span style="font-size:0.75rem; font-weight:500; color:var(--text-dim);">retries</span></div>
-            <div class="rf-metric-sub">
-              <div>TX failed: <strong class="mono">${Number(st.tx_failed || 0).toLocaleString()}</strong>${sta.failedDelta > 0 ? ` <span class="pill crit">+${sta.failedDelta}</span>` : ''} · Beacon loss: <strong class="mono">${st.beacon_loss || 0}</strong></div>
-              <div>Total retries: <span class="mono">${Number(st.tx_retries || 0).toLocaleString()}</span> / ${Number(st.tx_packets || 0).toLocaleString()} pkts</div>
-            </div>
-            <div class="meter">
-              <div class="meter-fill ${retryCls === 'good' ? '' : retryCls}" style="width:${Math.min(100, retryPct * 2).toFixed(1)}%;"></div>
-            </div>
-            <div class="rf-metric-diag">
-              ${retryPct >= 25 ? 'Heavy airtime collisions — expect latency jitter' : retryPct >= 10 ? 'Moderate hotel Wi-Fi contention' : 'Low frame contention on uplink'}
+            <!-- 3. Uplink Stability -->
+            <div class="rf-metric-card">
+              <div class="rf-metric-head">
+                <span class="metric-label" style="margin:0;">3. Uplink Stability</span>
+                <span class="pill ${stabCls}">${esc(stabLabel)}</span>
+              </div>
+              <div class="rf-metric-val mono">${esc(fmtUptime(st.connected_time))}</div>
+              <div class="rf-metric-sub">
+                <div>Router uptime: <strong class="mono">${esc(fmtUptime(model.uptimeSec))}</strong></div>
+                <div>AP: <span class="mono">${esc(st.mac)}</span> · Idle: <span class="mono">${esc(fmtInactive(st.inactive_time_ms))}</span></div>
+              </div>
+              ${chart3Html}
+              <div class="rf-metric-diag"><span>${esc(stabDiag)}</span></div>
             </div>
           </div>
 
-          <!-- 5. Actual Uplink Bandwidth (sysfs) -->
-          <div class="rf-metric-card">
-            <div class="rf-metric-head">
-              <span class="metric-label" style="margin:0;">5. Actual Uplink</span>
-              <span class="pill">${ceilingMbps && actualMbps != null ? `${utilPct.toFixed(0)}% cap` : 'sysfs'}</span>
+          <!-- Bottom Row: 4. Contention & Loss (UniFi Showcase) · 5. Actual Uplink Bandwidth -->
+          <div class="rf-bento-bottom">
+            <!-- 4. Packet Loss & Contention (UniFi-inspired) -->
+            <div class="rf-metric-card rf-featured">
+              <div class="rf-metric-head">
+                <span class="metric-label" style="margin:0;">4. Contention &amp; Loss (TX Retries)</span>
+                <div style="display:flex; gap:6px; align-items:center;">
+                  ${sta.failedDelta > 0 ? `<span class="pill ${sta.failedDelta >= 10 ? 'crit' : 'warn'}">+${sta.failedDelta} failed</span>` : ''}
+                  <span class="pill ${retryCls}" title="${sta.liveRetryPct != null ? `Bounded retries/(pkts+retries) over rolling 15s (${sta.winTxPkts} TX pkts)` : `Idle window (${sta.winTxPkts} / ${RETRY_MIN_PKTS} min pkts) — showing session average`}">${sta.liveRetryPct != null ? '15s Rolling' : 'Session Avg'}</span>
+                </div>
+              </div>
+              <div class="rf-metric-kpis">
+                <div class="rf-metric-val mono" style="color:${retryCls === 'good' ? 'var(--text)' : retryColor};">
+                  ${retryPct.toFixed(1)}% <span style="font-size:0.78rem; font-weight:500; color:var(--text-dim);">TX retries</span>
+                </div>
+                <div class="rf-kpi-strip">
+                  <div class="rf-kpi-item"><span>Peak</span><strong>${retryPeak.toFixed(1)}%</strong></div>
+                  <div class="rf-kpi-item"><span>Avg</span><strong>${retryAvg.toFixed(1)}%</strong></div>
+                  <div class="rf-kpi-item"><span>TX Failed</span><strong>${Number(st.tx_failed || 0).toLocaleString()}</strong></div>
+                  <div class="rf-kpi-item"><span>Beacon Loss</span><strong>${st.beacon_loss || 0}</strong></div>
+                  <div class="rf-kpi-item"><span>Hosts</span><strong style="color:var(--info);">${curHosts}</strong></div>
+                </div>
+              </div>
+              ${chart4Html}
+              <div class="rf-metric-diag">
+                <span>${retryPct >= 25 ? 'Heavy airtime collisions — expect latency jitter' : retryPct >= 10 ? 'Moderate hotel Wi-Fi contention' : 'Low frame contention on uplink'}</span>
+                <span class="mono">${Number(st.tx_retries || 0).toLocaleString()} retries / ${Number(st.tx_packets || 0).toLocaleString()} pkts</span>
+              </div>
             </div>
-            <div class="rf-metric-val mono">${sta.rxBps != null ? esc(fmtRate(sta.rxBps)) : '—'} <span style="font-size:0.75rem; font-weight:500; color:var(--accent);">↓ RX</span></div>
-            <div class="rf-metric-sub">
-              <div>TX Upload: <strong class="mono">${sta.txBps != null ? esc(fmtRate(sta.txBps)) : '—'}</strong> ↑</div>
-              <div>Session: <span class="mono">${esc(fmtBytes(sta.sysfs?.rx_bytes))}</span> ↓ / <span class="mono">${esc(fmtBytes(sta.sysfs?.tx_bytes))}</span> ↑</div>
-            </div>
-            <div class="rf-metric-diag">
-              ${(sta.sysfs?.tx_dropped || sta.sysfs?.rx_dropped) ? `Drops: RX ${sta.sysfs.rx_dropped} / TX ${sta.sysfs.tx_dropped}` : 'Zero kernel queue drops on uplink'}
+
+            <!-- 5. Actual Uplink Bandwidth (sysfs) -->
+            <div class="rf-metric-card rf-featured">
+              <div class="rf-metric-head">
+                <span class="metric-label" style="margin:0;">5. Actual Uplink Bandwidth</span>
+                <span class="pill">${ceilingMbps && actualMbps != null ? `${utilPct.toFixed(0)}% of ceiling` : 'sysfs'}</span>
+              </div>
+              <div class="rf-metric-kpis">
+                <div class="rf-metric-val mono">
+                  ${sta.rxBps != null ? esc(fmtRate(sta.rxBps)) : '—'} <span style="font-size:0.76rem; font-weight:500; color:var(--accent);">↓</span>
+                  <span style="font-size:0.95rem; font-weight:600; color:var(--text-muted); margin-left:6px;">${sta.txBps != null ? esc(fmtRate(sta.txBps)) : '—'}</span> <span style="font-size:0.76rem; font-weight:500; color:var(--warn);">↑</span>
+                </div>
+                <div class="rf-kpi-strip">
+                  <div class="rf-kpi-item"><span>Session ↓</span><strong>${esc(fmtBytes(sta.sysfs?.rx_bytes))}</strong></div>
+                  <div class="rf-kpi-item"><span>Session ↑</span><strong>${esc(fmtBytes(sta.sysfs?.tx_bytes))}</strong></div>
+                  <div class="rf-kpi-item"><span>Hosts</span><strong style="color:var(--info);">${curHosts}</strong></div>
+                </div>
+              </div>
+              ${chart5Html}
+              <div class="rf-metric-diag">
+                <span>${(sta.sysfs?.tx_dropped || sta.sysfs?.rx_dropped) ? `Queue drops: RX ${sta.sysfs.rx_dropped} / TX ${sta.sysfs.tx_dropped}` : 'Zero kernel queue drops on uplink'}</span>
+                <span class="mono">/sys/class/net/${esc(sta.ifname)}</span>
+              </div>
             </div>
           </div>
         </div>
