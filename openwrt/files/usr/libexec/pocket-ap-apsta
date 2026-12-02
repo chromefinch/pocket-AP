@@ -1,0 +1,329 @@
+#!/bin/sh
+# Pocket-AP AP+STA Concurrency Watchdog & Resync Helper for OpenWrt (23.05 / 24.10 / 25.12+)
+#
+# Solves two real-world OpenWrt single-radio AP+STA failure modes:
+#   1. Channel/width (htmode) mismatch: e.g., UCI htmode=HE80/HE160 while upstream STA
+#      associated at 20 MHz (common on hotel 5 GHz APs) or channel 165 -> hostapd refuses
+#      to start AP.
+#   2. OpenWrt 25.12 hostapd BSS-reload desync: editing an AP iface on a shared AP+STA
+#      radio with channel=auto drops phyX-ap0 carrier while phyX-sta0 stays connected,
+#      leaving hostapd spamming "handle_probe_req: send failed" because wpa_supplicant
+#      never re-emits apsta_state(up=true).
+#
+# Usage:
+#   pocket-ap-apsta sync [radio_id] [--no-uci]
+#   pocket-ap-apsta status
+
+set -u
+
+LOCK_DIR="/tmp/pocket-ap-apsta.lock"
+RATE_FILE="/tmp/pocket-ap-apsta.last"
+
+htmode_width() {
+	case "$1" in
+		*320*) echo 320 ;;
+		*160*) echo 160 ;;
+		*80*)  echo 80 ;;
+		*40*)  echo 40 ;;
+		*)     echo 20 ;;
+	esac
+}
+
+htmode_prefix() {
+	case "$1" in
+		EHT*) echo "EHT" ;;
+		HE*)  echo "HE" ;;
+		VHT*) echo "VHT" ;;
+		*)    echo "HT" ;;
+	esac
+}
+
+max_legal_width() {
+	BAND="$1"
+	CH="$2"
+	if [ "$BAND" = "2g" ]; then
+		echo 40
+		return
+	fi
+	if [ "$BAND" = "5g" ]; then
+		if [ "$CH" -ge 165 ] 2>/dev/null; then
+			echo 20
+			return
+		fi
+		if [ "$CH" -ge 149 ] 2>/dev/null; then
+			echo 80
+			return
+		fi
+		echo 80
+		return
+	fi
+	echo 160
+}
+
+pick_htmode() {
+	CUR="$1"
+	BAND="$2"
+	CH="$3"
+	STA_W="$4"
+
+	MAX_W="$(max_legal_width "$BAND" "$CH")"
+	TARGET="$STA_W"
+	[ "$TARGET" -gt "$MAX_W" ] 2>/dev/null && TARGET="$MAX_W"
+	# Normalize to standard 20/40/80/160 steps
+	if [ "$TARGET" -ge 160 ] 2>/dev/null; then TARGET=160
+	elif [ "$TARGET" -ge 80 ] 2>/dev/null; then TARGET=80
+	elif [ "$TARGET" -ge 40 ] 2>/dev/null; then TARGET=40
+	else TARGET=20
+	fi
+
+	PRE="$(htmode_prefix "$CUR")"
+	# 2.4 GHz does not use VHT
+	if [ "$BAND" = "2g" ] && [ "$PRE" = "VHT" ]; then
+		PRE="HT"
+	fi
+	# HT only supports 20/40
+	if [ "$PRE" = "HT" ] && [ "$TARGET" -gt 40 ]; then
+		TARGET=40
+	fi
+	echo "${PRE}${TARGET}"
+}
+
+calc_sec_offset() {
+	FREQ="$1"
+	WIDTH="$2"
+	CENTER1="$3"
+
+	if [ -z "$CENTER1" ] || [ "$WIDTH" -le 20 ] 2>/dev/null; then
+		echo 0
+		return
+	fi
+	HALF=$((WIDTH / 2 - 10))
+	BASE=$((CENTER1 - HALF))
+	IDX=$(((FREQ - BASE) / 20))
+	if [ $((IDX % 2)) -eq 0 ]; then
+		echo 1
+	else
+		echo -1
+	fi
+}
+
+read_carrier() {
+	IFNAME="$1"
+	if [ -r "/sys/class/net/${IFNAME}/carrier" ]; then
+		cat "/sys/class/net/${IFNAME}/carrier" 2>/dev/null || echo 0
+	else
+		echo 0
+	fi
+}
+
+parse_iw_info() {
+	IFNAME="$1"
+	INFO="$(iw dev "$IFNAME" info 2>/dev/null || true)"
+	[ -n "$INFO" ] || return 1
+	IW_PHY="$(printf '%s\n' "$INFO" | sed -nE 's/^[[:space:]]*wiphy[[:space:]]+([0-9]+).*/phy\1/p' | head -n 1)"
+	CH_LINE="$(printf '%s\n' "$INFO" | grep -E '^[[:space:]]*channel[[:space:]]+' | head -n 1 || true)"
+	IW_CH="$(printf '%s' "$CH_LINE" | sed -nE 's/.*channel[[:space:]]+([0-9]+).*/\1/p')"
+	IW_FREQ="$(printf '%s' "$CH_LINE" | sed -nE 's/.*\(([0-9]+)[[:space:]]*MHz\).*/\1/p')"
+	IW_WIDTH="$(printf '%s' "$CH_LINE" | sed -nE 's/.*width:[[:space:]]*([0-9]+)[[:space:]]*MHz.*/\1/p')"
+	IW_CENTER1="$(printf '%s' "$CH_LINE" | sed -nE 's/.*center1:[[:space:]]*([0-9]+)[[:space:]]*MHz.*/\1/p')"
+	[ -n "$IW_FREQ" ] || return 1
+	[ -n "$IW_WIDTH" ] || IW_WIDTH=20
+	[ -n "$IW_CENTER1" ] || IW_CENTER1="$IW_FREQ"
+	return 0
+}
+
+find_radio_ifaces() {
+	RADIO="$1"
+	STATUS_JSON="$2"
+	STA_IF=""
+	AP_IF=""
+
+	i=0
+	while [ "$i" -lt 16 ]; do
+		MODE="$(printf '%s' "$STATUS_JSON" | jsonfilter -e "@.${RADIO}.interfaces[$i].config.mode" 2>/dev/null || true)"
+		[ -n "$MODE" ] || break
+		IFNAME="$(printf '%s' "$STATUS_JSON" | jsonfilter -e "@.${RADIO}.interfaces[$i].ifname" 2>/dev/null || true)"
+		if [ "$MODE" = "sta" ] && [ -n "$IFNAME" ] && [ -z "$STA_IF" ]; then
+			STA_IF="$IFNAME"
+		elif [ "$MODE" = "ap" ] && [ -n "$IFNAME" ] && [ -z "$AP_IF" ]; then
+			AP_IF="$IFNAME"
+		fi
+		i=$((i + 1))
+	done
+}
+
+radio_has_enabled_ap_uci() {
+	RADIO="$1"
+	for sec in $(uci -q show wireless | sed -nE 's/^wireless\.([^.=]+)=wifi-iface$/\1/p'); do
+		DEV="$(uci -q get "wireless.${sec}.device" || true)"
+		[ "$DEV" = "$RADIO" ] || continue
+		MODE="$(uci -q get "wireless.${sec}.mode" || echo 'ap')"
+		[ "$MODE" = "ap" ] || continue
+		DIS="$(uci -q get "wireless.${sec}.disabled" || echo '0')"
+		if [ "$DIS" != "1" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+radio_has_enabled_sta_uci() {
+	RADIO="$1"
+	for sec in $(uci -q show wireless | sed -nE 's/^wireless\.([^.=]+)=wifi-iface$/\1/p'); do
+		DEV="$(uci -q get "wireless.${sec}.device" || true)"
+		[ "$DEV" = "$RADIO" ] || continue
+		MODE="$(uci -q get "wireless.${sec}.mode" || echo 'ap')"
+		[ "$MODE" = "sta" ] || continue
+		DIS="$(uci -q get "wireless.${sec}.disabled" || echo '0')"
+		if [ "$DIS" != "1" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+can_reload_radio() {
+	RADIO="$1"
+	NOW="$(date +%s)"
+	if [ -r "${RATE_FILE}.${RADIO}" ]; then
+		PREV="$(cat "${RATE_FILE}.${RADIO}" 2>/dev/null || echo 0)"
+		DIFF=$((NOW - PREV))
+		if [ "$DIFF" -lt 25 ]; then
+			return 1
+		fi
+	fi
+	echo "$NOW" > "${RATE_FILE}.${RADIO}"
+	return 0
+}
+
+sync_radio() {
+	RADIO="$1"
+	ALLOW_UCI="$2"
+	FORCE_UCI="$3"
+	STATUS_JSON="$4"
+
+	radio_has_enabled_sta_uci "$RADIO" || return 0
+	radio_has_enabled_ap_uci "$RADIO" || return 0
+
+	find_radio_ifaces "$RADIO" "$STATUS_JSON"
+	[ -n "$STA_IF" ] || return 0
+
+	# Only act when STA is actually associated and carrying link
+	STA_CARRIER="$(read_carrier "$STA_IF")"
+	[ "$STA_CARRIER" = "1" ] || return 0
+
+	parse_iw_info "$STA_IF" || return 0
+	STA_PHY="$IW_PHY"
+	STA_CH="$IW_CH"
+	STA_FREQ="$IW_FREQ"
+	STA_WIDTH="$IW_WIDTH"
+	STA_CENTER1="$IW_CENTER1"
+
+	AP_CARRIER="0"
+	if [ -n "$AP_IF" ]; then
+		AP_CARRIER="$(read_carrier "$AP_IF")"
+	fi
+
+	UCI_BAND="$(uci -q get "wireless.${RADIO}.band" || echo '5g')"
+	UCI_CH="$(uci -q get "wireless.${RADIO}.channel" || echo 'auto')"
+	UCI_HT="$(uci -q get "wireless.${RADIO}.htmode" || echo 'HE20')"
+	CUR_W="$(htmode_width "$UCI_HT")"
+	TARGET_HT="$(pick_htmode "$UCI_HT" "$UCI_BAND" "$STA_CH" "$STA_WIDTH")"
+	TARGET_W="$(htmode_width "$TARGET_HT")"
+
+	# Fast path: AP is already up with carrier -> do not disrupt unless user explicitly forced sync
+	if [ "$AP_CARRIER" = "1" ]; then
+		if [ "$FORCE_UCI" != "1" ] || { [ "$CUR_W" -le "$TARGET_W" ] && [ "$UCI_CH" = "$STA_CH" ]; }; then
+			ACTION_TAKEN="noop"
+			return 0
+		fi
+	fi
+
+	# Step 1: If AP is down/desynced and UCI width is already compatible, nudge hostapd apsta_state first (non-disruptive!)
+	if [ "$AP_CARRIER" != "1" ] && [ "$CUR_W" -le "$TARGET_W" ] && [ -n "$STA_PHY" ]; then
+		SEC_OFF="$(calc_sec_offset "$STA_FREQ" "$STA_WIDTH" "$STA_CENTER1")"
+		logger -t pocket-ap-apsta "Nudging hostapd apsta_state for ${RADIO} (${STA_PHY}) freq=${STA_FREQ} sec=${SEC_OFF}"
+		ubus call hostapd apsta_state "{\"phy\":\"${STA_PHY}\",\"up\":true,\"frequency\":${STA_FREQ},\"sec_chan_offset\":${SEC_OFF},\"csa\":false}" >/dev/null 2>&1 || true
+		sleep 2
+		if [ -n "$AP_IF" ] && [ "$(read_carrier "$AP_IF")" = "1" ]; then
+			logger -t pocket-ap-apsta "Recovered ${AP_IF} via hostapd apsta_state nudge"
+			ACTION_TAKEN="nudged"
+			return 0
+		fi
+	fi
+
+	# Step 2: Reconcile UCI channel & htmode if allowed and no uncommitted wireless UCI changes exist
+	if [ "$ALLOW_UCI" = "1" ]; then
+		PENDING="$(uci -q changes wireless || true)"
+		if [ -z "$PENDING" ] && { [ "$FORCE_UCI" = "1" ] || can_reload_radio "$RADIO"; }; then
+			CHANGED=0
+			if [ "$UCI_HT" != "$TARGET_HT" ] && [ "$CUR_W" -gt "$TARGET_W" ]; then
+				uci -q set "wireless.${RADIO}.htmode=${TARGET_HT}"
+				CHANGED=1
+			fi
+			if [ "$UCI_CH" != "$STA_CH" ]; then
+				uci -q set "wireless.${RADIO}.channel=${STA_CH}"
+				CHANGED=1
+			fi
+			if [ "$CHANGED" = "1" ]; then
+				uci -q commit wireless
+				logger -t pocket-ap-apsta "Synced ${RADIO} to ch=${STA_CH} htmode=${TARGET_HT} (matching ${STA_IF} ${STA_WIDTH}MHz) and reloading radio"
+				wifi reload "$RADIO" >/dev/null 2>&1 || true
+				ACTION_TAKEN="reconciled_uci"
+				return 0
+			elif [ "$AP_CARRIER" != "1" ]; then
+				# UCI already matched but hostapd was wedged -> clean radio restart
+				logger -t pocket-ap-apsta "AP ${AP_IF} still down on ${RADIO} despite matching UCI; restarting ${RADIO}"
+				wifi down "$RADIO" >/dev/null 2>&1 || true
+				sleep 1
+				wifi up "$RADIO" >/dev/null 2>&1 || true
+				ACTION_TAKEN="restarted_radio"
+				return 0
+			fi
+		fi
+	fi
+}
+
+do_sync() {
+	TARGET_RADIO="${1:-}"
+	ALLOW_UCI="${2:-1}"
+	FORCE_UCI="${3:-0}"
+
+	if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+		echo '{"ok":true,"action":"locked"}'
+		return 0
+	fi
+	trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+
+	STATUS_JSON="$(ubus call network.wireless status 2>/dev/null || echo '{}')"
+	ACTION_TAKEN="noop"
+
+	if [ -n "$TARGET_RADIO" ]; then
+		sync_radio "$TARGET_RADIO" "$ALLOW_UCI" "$FORCE_UCI" "$STATUS_JSON"
+	else
+		for sec in $(uci -q show wireless | sed -nE 's/^wireless\.([^.=]+)=wifi-device$/\1/p'); do
+			sync_radio "$sec" "$ALLOW_UCI" "$FORCE_UCI" "$STATUS_JSON"
+		done
+	fi
+
+	printf '{"ok":true,"action":"%s"}\n' "$ACTION_TAKEN"
+}
+
+case "${1:-sync}" in
+	sync)
+		if [ "${2:-}" = "--no-uci" ]; then
+			do_sync "" "0" "0"
+		elif [ "${3:-}" = "--no-uci" ]; then
+			do_sync "${2:-}" "0" "0"
+		else
+			do_sync "${2:-}" "1" "0"
+		fi
+		;;
+	force_sync)
+		do_sync "${2:-}" "1" "1"
+		;;
+	*)
+		echo '{"ok":false,"error":"unknown command"}'
+		exit 1
+		;;
+esac

@@ -36,11 +36,13 @@ define Package/pocket-ap/install
 	$(INSTALL_DATA) ./files/usr/share/rpcd/ucode/pocket-ap $(1)/usr/share/rpcd/ucode/pocket-ap
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-portal $(1)/usr/libexec/pocket-ap-portal
+	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-apsta $(1)/usr/libexec/pocket-ap-apsta
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-switch $(1)/usr/libexec/pocket-ap-switch
 	$(INSTALL_DIR) $(1)/etc/rc.button
 	$(INSTALL_BIN) ./files/etc/rc.button/BTN_0 $(1)/etc/rc.button/BTN_0
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/95-pocket-ap-portal $(1)/etc/hotplug.d/iface/95-pocket-ap-portal
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/96-pocket-ap-apsta $(1)/etc/hotplug.d/iface/96-pocket-ap-apsta
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-pocket-ap $(1)/etc/uci-defaults/90-pocket-ap
 endef

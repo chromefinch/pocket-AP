@@ -168,8 +168,25 @@ export function mockUbusCall(object, method, params = {}) {
           vpn_killswitch: false,
           invert: false,
           last: { at: 0, state: '', action: '', result: '' }
+        },
+        apsta: {
+          interfaces: {
+            'phy0-ap0': { ifname: 'phy0-ap0', phy: 'phy0', type: 'AP', channel: Number(state.wireless.radio0.channel) || 6, freq: 2437, width_mhz: 20, center1: 2437, carrier: !isOff(state.wireless.radio0.disabled) && !isOff(state.wireless.default_radio0.disabled), is_dfs: false },
+            'phy1-ap0': { ifname: 'phy1-ap0', phy: 'phy1', type: 'AP', channel: Number(state.wireless.radio1.channel) || 36, freq: 5180, width_mhz: 20, center1: 5180, carrier: !isOff(state.wireless.radio1.disabled) && !isOff(state.wireless.default_radio1.disabled), is_dfs: false },
+            'phy1-sta0': { ifname: 'phy1-sta0', phy: 'phy1', type: 'managed', channel: 36, freq: 5180, width_mhz: 20, center1: 5180, carrier: !isOff(state.wireless.radio1.disabled) && !isOff(state.wireless.wifinet_sta?.disabled), is_dfs: false }
+          }
         }
       };
+    }
+    if (method === 'apsta_status') {
+      return { interfaces: {} };
+    }
+    if (method === 'apsta_sync') {
+      if (state.wireless.radio1) {
+        state.wireless.radio1.channel = '36';
+        state.wireless.radio1.htmode = 'HE20';
+      }
+      return { ok: true, action: 'reconciled_uci' };
     }
     if (method === 'switch_get') {
       return state.hwSwitch || { supported: true, position: 'off', action: 'wifi', wg_iface: 'wg0', vpn_killswitch: false, invert: false, last: { at: 0, state: '', action: '', result: '' } };
@@ -401,10 +418,10 @@ export function mockUbusCall(object, method, params = {}) {
   if (object === 'iwinfo' && method === 'scan') {
     return {
       results: [
-        { ssid: 'GrandHotel_Guest', bssid: 'AA:BB:CC:11:22:33', channel: 36, signal: -54, encryption: { enabled: true, authentication: ['psk'] } },
-        { ssid: 'Airport_Free_WiFi', bssid: 'AA:BB:CC:44:55:66', channel: 6, signal: -62, encryption: { enabled: false } },
-        { ssid: 'CafeEspresso_5G', bssid: 'AA:BB:CC:77:88:99', channel: 149, signal: -69, encryption: { enabled: true, authentication: ['sae', 'psk'] } },
-        { ssid: 'ConferenceHall', bssid: 'AA:BB:CC:99:00:11', channel: 11, signal: -78, encryption: { enabled: true, authentication: ['psk'] } }
+        { ssid: 'GrandHotel_Guest', bssid: 'AA:BB:CC:11:22:33', channel: 36, signal: -54, ht_operation: { primary_channel: 36, secondary_channel_offset: 'no secondary', channel_width: 20 }, encryption: { enabled: true, authentication: ['psk'] } },
+        { ssid: 'Airport_Free_WiFi', bssid: 'AA:BB:CC:44:55:66', channel: 6, signal: -62, ht_operation: { primary_channel: 6, secondary_channel_offset: 'no secondary', channel_width: 20 }, encryption: { enabled: false } },
+        { ssid: 'CafeEspresso_5G', bssid: 'AA:BB:CC:77:88:99', channel: 149, signal: -69, ht_operation: { primary_channel: 149, secondary_channel_offset: 'above', channel_width: 20 }, vht_operation: { channel_width: 80 }, encryption: { enabled: true, authentication: ['sae', 'psk'] } },
+        { ssid: 'ConferenceHall', bssid: 'AA:BB:CC:99:00:11', channel: 11, signal: -78, ht_operation: { primary_channel: 11, secondary_channel_offset: 'no secondary', channel_width: 20 }, encryption: { enabled: true, authentication: ['psk'] } }
       ]
     };
   }

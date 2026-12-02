@@ -16,9 +16,11 @@ ssh "${USER}@${ROUTER}" '
   rm -f /usr/share/rpcd/acl.d/pocket-ap.json
   rm -f /usr/share/rpcd/ucode/pocket-ap
   rm -f /usr/libexec/pocket-ap-portal
+  rm -f /usr/libexec/pocket-ap-apsta
   rm -f /usr/libexec/pocket-ap-switch
   rm -f /etc/rc.button/BTN_0
   rm -f /etc/hotplug.d/iface/95-pocket-ap-portal
+  rm -f /etc/hotplug.d/iface/96-pocket-ap-apsta
   rm -f /tmp/dnsmasq.*.d/pocket-ap-adblock.conf /tmp/dnsmasq.d/pocket-ap-adblock.conf
   rm -f /tmp/dnsmasq.*.d/pocket-ap-portal.conf /tmp/dnsmasq.d/pocket-ap-portal.conf
   /etc/init.d/rpcd restart

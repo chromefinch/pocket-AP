@@ -237,7 +237,18 @@ export const dashboardView = {
         <div class="card-footer">
           <span>
             Live OpenWrt state via <code>luci-rpc</code> + <code>uci</code> —
-            ${snap.radios.map((r) => `${esc(r.bandShort)}: <strong>${r.runtimeUp ? `UP (Ch ${esc(r.liveChannel)})` : 'OFF'}</strong>`).join(' · ')}
+            ${snap.radios.map((r) => {
+              const st = r.runtimeUp
+                ? `UP (Ch ${esc(r.liveChannel)}${r.liveWidthMhz ? ` • ${r.liveWidthMhz}MHz` : ''})`
+                : r.apState === 'waiting_sta'
+                  ? 'PAUSED (Waiting for STA)'
+                  : r.apState === 'desync'
+                    ? 'DESYNC (AP Down)'
+                    : r.staOnRadio?.enabled
+                      ? `STA Only (Ch ${esc(r.staOnRadio.channel || r.liveChannel)})`
+                      : 'OFF';
+              return `${esc(r.bandShort)}: <strong>${st}</strong>`;
+            }).join(' · ')}
           </span>
           <span>Updated ${new Date(snap.fetchedAt).toLocaleTimeString()}</span>
         </div>

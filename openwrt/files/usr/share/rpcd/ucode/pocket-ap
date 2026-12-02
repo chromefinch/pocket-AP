@@ -303,6 +303,8 @@ function saveWifiProfiles(profiles) {
 			ssid,
 			radioId,
 			bandLabel: trim(`${p.bandLabel ?? ''}`),
+			channel: p.channel ? +p.channel : null,
+			widthMhz: p.widthMhz ? +p.widthMhz : null,
 			encryption: trim(`${p.encryption ?? 'psk2'}`),
 			key: `${p.key ?? ''}`,
 			locked: !!p.locked,
@@ -421,11 +423,151 @@ function callPortalHelper(args) {
 	}
 }
 
+let nl80211Mod = null;
+try { nl80211Mod = require('nl80211'); } catch (e) {}
+
+function freqToChannel(freq) {
+	if (!freq) return null;
+	if (freq == 2484) return 14;
+	if (freq >= 2412 && freq <= 2472) return int((freq - 2407) / 5);
+	if (freq >= 5000 && freq <= 5895) return int((freq - 5000) / 5);
+	if (freq == 5935) return 2;
+	if (freq >= 5955 && freq <= 7115) return int((freq - 5950) / 5);
+	return null;
+}
+
+function nlWidthToMhz(w) {
+	if (w == 0 || w == 1) return 20;
+	if (w == 2) return 40;
+	if (w == 3) return 80;
+	if (w == 4 || w == 5) return 160;
+	if (w == 13) return 320;
+	return null;
+}
+
+function readApStaState() {
+	// Fast path: native in-process nl80211 dump (zero-fork, immune to popen/SIGCHLD races)
+	if (nl80211Mod) {
+		try {
+			let list = nl80211Mod.request(
+				nl80211Mod.const.NL80211_CMD_GET_INTERFACE,
+				nl80211Mod.const.NLM_F_DUMP
+			);
+			if (type(list) == 'array') {
+				let ifaces = {};
+				for (let it in list) {
+					let ifname = it.ifname ?? it.dev;
+					if (!ifname) continue;
+					let freq = it.wiphy_freq ? +it.wiphy_freq : null;
+					let ch = freqToChannel(freq);
+					let wMhz = it.channel_width != null ? nlWidthToMhz(+it.channel_width) : (freq ? 20 : null);
+					let car = readTrim(`/sys/class/net/${ifname}/carrier`);
+					let iftype = +it.iftype;
+					ifaces[ifname] = {
+						ifname,
+						phy: it.wiphy != null ? `phy${it.wiphy}` : '',
+						type: iftype == 3 ? 'AP' : iftype == 2 ? 'managed' : `${iftype}`,
+						channel: ch,
+						freq,
+						width_mhz: wMhz,
+						center1: it.center_freq1 ? +it.center_freq1 : freq,
+						carrier: car == '1',
+						is_dfs: ch != null && ch >= 52 && ch <= 144
+					};
+				}
+				return { interfaces: ifaces };
+			}
+		} catch (e) {}
+	}
+
+	// Fallback: parse `iw dev` with retry if netlink dump was interrupted
+	let iwBin = access('/usr/sbin/iw') ? '/usr/sbin/iw' : (access('/sbin/iw') ? '/sbin/iw' : null);
+	if (!iwBin) return { interfaces: {} };
+
+	let raw = '';
+	for (let attempt = 0; attempt < 2; attempt++) {
+		let fd = popen(`${iwBin} dev 2>/dev/null`);
+		if (!fd) continue;
+		raw = fd.read('all') ?? '';
+		fd.close();
+		if (length(raw) > 0) break;
+	}
+	if (!length(raw)) return { interfaces: {} };
+
+	let ifaces = {};
+	let curPhy = '';
+	let curIf = null;
+	for (let line in split(raw, '\n')) {
+		let mPhy = match(line, /^phy#(\d+)/);
+		if (mPhy) {
+			curPhy = `phy${mPhy[1]}`;
+			curIf = null;
+			continue;
+		}
+		let mIf = match(line, /^\s+Interface\s+(\S+)/);
+		if (mIf) {
+			curIf = mIf[1];
+			let car = readTrim(`/sys/class/net/${curIf}/carrier`);
+			ifaces[curIf] = {
+				ifname: curIf,
+				phy: curPhy,
+				type: '',
+				channel: null,
+				freq: null,
+				width_mhz: null,
+				center1: null,
+				carrier: car == '1',
+				is_dfs: false
+			};
+			continue;
+		}
+		if (!curIf || !ifaces[curIf]) continue;
+		let mType = match(line, /^\s+type\s+(\S+)/);
+		if (mType) {
+			ifaces[curIf].type = mType[1];
+			continue;
+		}
+		let mCh = match(line, /^\s+channel\s+(\d+)\s+\((\d+)\s*MHz\)/);
+		if (mCh) {
+			let ch = +mCh[1];
+			let freq = +mCh[2];
+			let mW = match(line, /width:\s*(\d+)\s*MHz/);
+			let mC = match(line, /center1:\s*(\d+)\s*MHz/);
+			ifaces[curIf].channel = ch;
+			ifaces[curIf].freq = freq;
+			ifaces[curIf].width_mhz = mW ? +mW[1] : 20;
+			ifaces[curIf].center1 = mC ? +mC[1] : freq;
+			ifaces[curIf].is_dfs = (ch >= 52 && ch <= 144);
+		}
+	}
+	return { interfaces: ifaces };
+}
+
+function callApStaSync(args) {
+	if (!access('/usr/libexec/pocket-ap-apsta'))
+		return { ok: false, error: 'AP+STA sync helper unavailable' };
+	let cmd = args.force ? 'force_sync' : 'sync';
+	let radio = replace(`${args.radio ?? ''}`, /[^A-Za-z0-9_]/g, '');
+	let cli = `/usr/libexec/pocket-ap-apsta ${cmd}`;
+	if (length(radio)) cli += ` ${radio}`;
+	if (args.no_uci && !args.force) cli += ' --no-uci';
+	let fd = popen(`${cli} 2>/dev/null`);
+	if (!fd) return { ok: false, error: 'Failed to execute AP+STA helper' };
+	let raw = trim(fd.read('all') ?? '');
+	fd.close();
+	if (!length(raw)) return { ok: true, action: 'noop' };
+	try {
+		return json(raw);
+	} catch (e) {
+		return { ok: true, action: 'unknown', raw };
+	}
+}
+
 const methods = {
 	telemetry: {
 		call: function() {
 			return {
-				version: '0.2.3',
+				version: '0.2.4',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -433,8 +575,22 @@ const methods = {
 				tailscale: readTailscaleStatus(),
 				landing: getLandingMode(),
 				portal: callPortalHelper('status'),
-				hw_switch: readSwitchState()
+				hw_switch: readSwitchState(),
+				apsta: readApStaState()
 			};
+		}
+	},
+
+	apsta_status: {
+		call: function() {
+			return readApStaState();
+		}
+	},
+
+	apsta_sync: {
+		args: { radio: '', force: false, no_uci: false },
+		call: function(request) {
+			return callApStaSync(request.args ?? {});
 		}
 	},
 

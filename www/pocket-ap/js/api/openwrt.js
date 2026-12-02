@@ -60,6 +60,101 @@ function validMac(mac) {
   return /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(String(mac || '').trim());
 }
 
+// ---- AP+STA Same-Radio Concurrency Helpers ---------------------------------
+
+export function isDfsChannel(ch) {
+  const n = Number(ch);
+  return Number.isFinite(n) && n >= 52 && n <= 144;
+}
+
+export function htmodeWidthMhz(htmode) {
+  const m = String(htmode || '').match(/(320|160|80|40|20)/);
+  return m ? Number(m[1]) : 20;
+}
+
+export function maxWidthForChannel(band, ch) {
+  const n = Number(ch);
+  if (band === '24' || band === '2g') return 40;
+  if (band === '5' || band === '5g') {
+    if (Number.isFinite(n) && n >= 165) return 20;
+    if (Number.isFinite(n) && n >= 149) return 80;
+    return 80;
+  }
+  return 160;
+}
+
+export function extractScanWidthMhz(item) {
+  const vhtW = Number(item?.vht_operation?.channel_width || 0);
+  if (vhtW >= 160) return 160;
+  if (vhtW === 80) return 80;
+  const sec = String(item?.ht_operation?.secondary_channel_offset || '').toLowerCase();
+  if (sec === 'above' || sec === 'below') return 40;
+  const htW = Number(item?.ht_operation?.channel_width || 0);
+  if (htW === 40) return 40;
+  return 20;
+}
+
+export function pickCompatibleHtmode(currentHtmode, supportedHtmodes, band, targetWidthMhz, channel) {
+  const maxLegal = maxWidthForChannel(band, channel);
+  const rawTarget = Math.min(Number(targetWidthMhz) || 20, maxLegal);
+  const steps = [160, 80, 40, 20];
+  const width = steps.find((s) => rawTarget >= s) || 20;
+
+  const cur = String(currentHtmode || '').toUpperCase();
+  const supported = Array.isArray(supportedHtmodes) ? supportedHtmodes.map((h) => String(h).toUpperCase()) : [];
+
+  const prefMatch = cur.match(/^(EHT|HE|VHT|HT)/);
+  let prefixes = prefMatch ? [prefMatch[1], 'HE', 'VHT', 'HT'] : ['HE', 'VHT', 'HT'];
+  if (band === '24' || band === '2g') {
+    prefixes = prefixes.filter((p) => p !== 'VHT');
+  }
+
+  for (const pre of prefixes) {
+    const w = (pre === 'HT' && width > 40) ? 40 : width;
+    const cand = `${pre}${w}`;
+    if (!supported.length || supported.includes(cand)) return cand;
+  }
+
+  // Fallback to highest supported mode <= target width
+  const fallback = supported
+    .filter((m) => htmodeWidthMhz(m) <= width)
+    .sort((a, b) => htmodeWidthMhz(b) - htmodeWidthMhz(a));
+  return fallback[0] || (band === '24' || band === '2g' ? 'HT20' : 'HE20');
+}
+
+function resolveFallbackCountry(wUci, liveWireless) {
+  for (const sec of Object.values(wUci || {})) {
+    if (sec?.['.type'] === 'wifi-device' && sec.country && sec.country !== '00') {
+      return String(sec.country).trim().toUpperCase();
+    }
+  }
+  for (const live of Object.values(liveWireless || {})) {
+    const c = live?.iwinfo?.country || live?.config?.country;
+    if (c && c !== '00') return String(c).trim().toUpperCase();
+  }
+  return '';
+}
+
+function radioHasEnabledStaInUci(wUci, radioId) {
+  return Object.values(wUci || {}).some(
+    (s) => s && s['.type'] === 'wifi-iface' && s.device === radioId && s.mode === 'sta' && !isTruthy(s.disabled)
+  );
+}
+
+function radioHasEnabledApInUci(wUci, radioId) {
+  return Object.values(wUci || {}).some(
+    (s) => s && s['.type'] === 'wifi-iface' && s.device === radioId && (!s.mode || s.mode === 'ap') && !isTruthy(s.disabled)
+  );
+}
+
+export function syncApSta(radioId = '', { force = false, noUci = false } = {}) {
+  return ubusCall('pocket-ap', 'apsta_sync', {
+    radio: radioId || '',
+    force: !!force,
+    no_uci: !!noUci
+  });
+}
+
 // ---- Snapshot Fetch (Dual-Source Truth) ------------------------------------
 
 export async function fetchSnapshot() {
@@ -121,6 +216,7 @@ export async function fetchSnapshot() {
   }
 
   // Collect live AP ifnames so we can query associated clients via hostapd / iwinfo
+  const apstaIfaces = telemetry?.apsta?.interfaces ?? {};
   const liveApIfaces = [];
   const radios = uciDevices.map((dev) => {
     const live = liveWireless?.[dev.id] ?? {};
@@ -129,20 +225,60 @@ export async function fetchSnapshot() {
       uciWifiIfaces.find((i) => i.device === dev.id && (!i.mode || i.mode === 'ap')) ||
       uciWifiIfaces.find((i) => i.device === dev.id && i.mode !== 'sta') ||
       null;
+    const staCfgOnRadio =
+      uciWifiIfaces.find((i) => i.device === dev.id && i.mode === 'sta') ||
+      null;
 
     const liveIfaces = Array.isArray(live.interfaces) ? live.interfaces : [];
     const liveAp = liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap' && (!apCfg || i.section === apCfg.id)) ||
                    liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap') ||
                    null;
+    const liveStaOnRadio = liveIfaces.find((i) => i?.config?.mode === 'sta') || null;
+
+    const apNetDev = liveAp?.ifname ? netDevs?.[liveAp.ifname] : null;
+    const apIw = liveAp?.ifname ? apstaIfaces?.[liveAp.ifname] : null;
+    const staIw = liveStaOnRadio?.ifname ? apstaIfaces?.[liveStaOnRadio.ifname] : null;
+
+    const apCarrier = liveAp?.ifname
+      ? (apIw ? !!apIw.carrier : (apNetDev?.link?.carrier !== undefined ? !!apNetDev.link.carrier : (apNetDev?.up !== undefined ? !!apNetDev.up : true)))
+      : false;
 
     const radioDisabled = isTruthy(dev.disabled);
     const ifaceDisabled = apCfg ? isTruthy(apCfg.disabled) : true;
+    const staEnabled = !radioDisabled && !!staCfgOnRadio && !isTruthy(staCfgOnRadio.disabled);
+    const staAssociated = !!(
+      liveStaOnRadio && liveStaOnRadio.ifname &&
+      (staIw?.carrier || liveStaOnRadio.iwinfo?.bssid || liveStaOnRadio.iwinfo?.ssid)
+    );
+    const staChannel = staIw?.channel ?? liveStaOnRadio?.iwinfo?.channel ?? null;
+    const staWidthMhz = staIw?.width_mhz ?? (liveStaOnRadio?.iwinfo?.htmode ? htmodeWidthMhz(liveStaOnRadio.iwinfo.htmode) : null);
+    const staIsDfs = isDfsChannel(staChannel);
+
     // CRITICAL LuCI-truthfulness rule: AP is only config-enabled if BOTH radio AND wifi-iface are enabled!
     const configEnabled = !radioDisabled && !ifaceDisabled && !!apCfg;
-    const runtimeUp = !!live.up && !!liveAp && !!liveAp.ifname && !live.pending;
-    const inSync = configEnabled === runtimeUp;
+    const runtimeUp = !!live.up && !!liveAp && !!liveAp.ifname && !live.pending && apCarrier !== false;
+    const sharedApSta = configEnabled && staEnabled;
 
-    if (liveAp?.ifname) {
+    const apState = !configEnabled
+      ? 'off'
+      : runtimeUp
+        ? 'up'
+        : (sharedApSta && !staAssociated)
+          ? 'waiting_sta'
+          : (sharedApSta && staAssociated && !apCarrier)
+            ? 'desync'
+            : 'down';
+
+    // When AP+STA share a radio and STA is not yet associated, OpenWrt intentionally pauses the AP via apsta_state.
+    const inSync = apState === 'waiting_sta' ? true : (configEnabled === runtimeUp);
+
+    const cfgHtmode = String(dev.htmode ?? live.config?.htmode ?? '');
+    const cfgChannel = String(dev.channel ?? 'auto');
+    const widthConflict = sharedApSta && !!staWidthMhz && htmodeWidthMhz(cfgHtmode) > staWidthMhz;
+    const channelConflict = sharedApSta && !!staChannel && cfgChannel !== 'auto' && cfgChannel !== String(staChannel);
+    const dfsConflict = sharedApSta && staIsDfs;
+
+    if (liveAp?.ifname && runtimeUp) {
       liveApIfaces.push({ ifname: liveAp.ifname, band: band.label, radioId: dev.id });
     }
 
@@ -151,9 +287,11 @@ export async function fetchSnapshot() {
       band: band.key,
       bandLabel: band.label,
       bandShort: band.short,
-      channel: String(dev.channel ?? 'auto'),
-      liveChannel: liveAp?.iwinfo?.channel ?? live.config?.channel ?? dev.channel ?? '—',
-      htmode: String(dev.htmode ?? live.config?.htmode ?? ''),
+      channel: cfgChannel,
+      liveChannel: apIw?.channel ?? liveAp?.iwinfo?.channel ?? staChannel ?? live.config?.channel ?? dev.channel ?? '—',
+      htmode: cfgHtmode,
+      liveWidthMhz: apIw?.width_mhz ?? staWidthMhz ?? (cfgHtmode ? htmodeWidthMhz(cfgHtmode) : null),
+      supportedHtmodes: Array.isArray(live.iwinfo?.htmodes) ? live.iwinfo.htmodes : [],
       country: String(dev.country ?? live.iwinfo?.country ?? ''),
       txpower: String(dev.txpower ?? ''),
       liveTxpower: live.iwinfo?.txpower ?? null,
@@ -161,9 +299,12 @@ export async function fetchSnapshot() {
       ifaceDisabled,
       configEnabled,
       runtimeUp,
+      apCarrier,
+      apState,
       pending: !!live.pending,
       inSync,
       activeIfname: liveAp?.ifname || '',
+      staIfname: liveStaOnRadio?.ifname || '',
       bssid: liveAp?.iwinfo?.bssid || '',
       ifaceId: apCfg?.id || '',
       ssid: apCfg?.ssid ?? '',
@@ -175,7 +316,21 @@ export async function fetchSnapshot() {
       isolate: isTruthy(apCfg?.isolate),
       wmm: apCfg?.wmm === undefined ? true : isTruthy(apCfg.wmm),
       roaming: isTruthy(apCfg?.ieee80211r),
-      clientCount: 0
+      clientCount: 0,
+      sharedApSta,
+      widthConflict,
+      channelConflict,
+      dfsConflict,
+      staOnRadio: staCfgOnRadio ? {
+        sectionId: staCfgOnRadio.id,
+        enabled: staEnabled,
+        associated: staAssociated,
+        ssid: liveStaOnRadio?.iwinfo?.ssid || staCfgOnRadio.ssid || '',
+        ifname: liveStaOnRadio?.ifname || '',
+        channel: staChannel,
+        widthMhz: staWidthMhz,
+        isDfs: staIsDfs
+      } : null
     };
   });
 
@@ -233,19 +388,35 @@ export async function fetchSnapshot() {
   }
   const primaryStaCfg = staConfigs[0] || null;
   const wwanIface = ifaces.find((i) => i.interface === 'wwan') || null;
+  const staDeviceId = primaryStaCfg?.device || liveSta?.radioId || '';
+  const staRadio = radios.find((r) => r.id === staDeviceId) || null;
+  const staIfname = liveSta?.ifname || wwanIface?.l3_device || '';
+  const staApstaIw = staIfname ? apstaIfaces?.[staIfname] : null;
+  const staChannel = staApstaIw?.channel ?? liveSta?.iwinfo?.channel ?? null;
+  const staWidthMhz = staApstaIw?.width_mhz ?? (liveSta?.iwinfo?.htmode ? htmodeWidthMhz(liveSta.iwinfo.htmode) : null);
+  const otherRadios = radios.filter((r) => r.id !== staDeviceId);
   const staStatus = {
     configured: !!primaryStaCfg,
     sectionId: primaryStaCfg?.id || null,
-    device: primaryStaCfg?.device || liveSta?.radioId || '',
+    device: staDeviceId,
+    band: staRadio?.band || '',
+    bandLabel: staRadio?.bandLabel || '',
     ssid: liveSta?.iwinfo?.ssid || primaryStaCfg?.ssid || '',
     bssid: liveSta?.iwinfo?.bssid || '',
     encryption: primaryStaCfg?.encryption || 'none',
     disabled: primaryStaCfg ? isTruthy(primaryStaCfg.disabled) : true,
-    associated: !!(liveSta && liveSta.ifname && (liveSta.iwinfo?.bssid || liveSta.iwinfo?.ssid)),
-    ifname: liveSta?.ifname || wwanIface?.l3_device || '',
+    associated: !!(liveSta && liveSta.ifname && (staApstaIw?.carrier || liveSta.iwinfo?.bssid || liveSta.iwinfo?.ssid)),
+    ifname: staIfname,
     signal: liveSta?.iwinfo?.signal ?? 0,
-    channel: liveSta?.iwinfo?.channel ?? null,
+    channel: staChannel,
+    widthMhz: staWidthMhz,
+    isDfs: isDfsChannel(staChannel),
     bitrate: liveSta?.iwinfo?.bitrate ?? 0,
+    sharedWithAp: !!staRadio?.sharedApSta,
+    apStateOnRadio: staRadio?.apState || 'off',
+    widthConflict: !!staRadio?.widthConflict,
+    channelConflict: !!staRadio?.channelConflict,
+    crossBandOptimal: !!(staRadio && !staRadio.configEnabled && otherRadios.some((r) => r.configEnabled)),
     wwanUp: !!wwanIface?.up,
     ipv4: wwanIface?.['ipv4-address']?.[0]?.address || null,
     netmask: wwanIface?.['ipv4-address']?.[0] ? cidrToNetmask(wwanIface['ipv4-address'][0].mask) : null,
@@ -545,19 +716,66 @@ export async function fetchSnapshot() {
 /**
  * Save Hotspot AP configuration for one radio.
  * Explicitly syncs BOTH `wifi-device.disabled` AND `wifi-iface.disabled`
- * so OpenWrt / LuCI / hostapd always agree!
+ * so OpenWrt / LuCI / hostapd always agree — while NEVER disabling the
+ * physical `wifi-device` if an enabled Wi-Fi Client (STA) is running on it,
+ * and automatically aligning channel/htmode/country for AP+STA concurrency!
  */
 export async function saveHotspotRadio(radio, form) {
   const keyErr = validateWifiKey(form.encryption, form.key);
   if (keyErr) throw new Error(keyErr);
 
+  const [wUciRaw, liveWireless] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+  const radioHasEnabledSta = radioHasEnabledStaInUci(wUci, radio.id);
+
   const enabled = !!form.enabled;
+  // CRITICAL: Never disable the physical radio while an enabled STA repeater is using it!
+  const devDisabled = (!enabled && !radioHasEnabledSta) ? '1' : '0';
+
+  let channel = form.channel || 'auto';
+  let htmode = form.htmode || radio.htmode;
+  let country = (form.country && form.country.trim()) ? form.country.trim().toUpperCase() : '';
+  let adjustedChannel = null;
+  let adjustedHtmode = null;
+  let inheritedCountry = null;
+
+  if (enabled && radioHasEnabledSta) {
+    const staInfo = radio.staOnRadio || {};
+    const liveStaCh = staInfo.channel;
+    const liveStaW = staInfo.widthMhz;
+    const supported = radio.supportedHtmodes?.length
+      ? radio.supportedHtmodes
+      : (liveWireless?.[radio.id]?.iwinfo?.htmodes ?? []);
+
+    if (liveStaCh && String(channel) !== String(liveStaCh)) {
+      channel = String(liveStaCh);
+      adjustedChannel = channel;
+    }
+    if (liveStaW) {
+      const safeHt = pickCompatibleHtmode(htmode, supported, radio.band, liveStaW, liveStaCh || channel);
+      if (htmodeWidthMhz(htmode) > htmodeWidthMhz(safeHt)) {
+        htmode = safeHt;
+        adjustedHtmode = safeHt;
+      }
+    }
+    if (!country && (!radio.country || radio.country === '00')) {
+      const fb = resolveFallbackCountry(wUci, liveWireless);
+      if (fb) {
+        country = fb;
+        inheritedCountry = fb;
+      }
+    }
+  }
+
   const devPatch = {
-    disabled: enabled ? '0' : '1',
-    channel: form.channel || 'auto',
-    htmode: form.htmode || radio.htmode
+    disabled: devDisabled,
+    channel,
+    htmode
   };
-  if (form.country && form.country.trim()) devPatch.country = form.country.trim().toUpperCase();
+  if (country) devPatch.country = country;
 
   await uciSet('wireless', radio.id, devPatch);
   if (form.txpower && String(form.txpower).trim()) {
@@ -587,18 +805,80 @@ export async function saveHotspotRadio(radio, form) {
   }
 
   await uciApplyRollback(95);
+
+  // Runtime-only nudge (safe during rollback) to guard against OpenWrt 25.12 hostapd BSS-reload desync
+  if (enabled && radioHasEnabledSta) {
+    setTimeout(() => { syncApSta(radio.id, { noUci: true }).catch(() => {}); }, 3500);
+  }
+
+  return {
+    keptRadioForSta: !enabled && radioHasEnabledSta,
+    sharedWithSta: enabled && radioHasEnabledSta,
+    adjustedChannel,
+    adjustedHtmode,
+    inheritedCountry
+  };
 }
 
 export async function toggleRadioPower(radio, enable) {
-  await uciSet('wireless', radio.id, { disabled: enable ? '0' : '1' });
+  const [wUciRaw, liveWireless] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+  const radioHasEnabledSta = radioHasEnabledStaInUci(wUci, radio.id);
+
+  // CRITICAL: Only disable wifi-device when no enabled STA is using this radio!
+  const devPatch = { disabled: (!enable && !radioHasEnabledSta) ? '1' : '0' };
+  let adjustedChannel = null;
+  let adjustedHtmode = null;
+
+  if (enable && radioHasEnabledSta) {
+    const staInfo = radio.staOnRadio || {};
+    const liveStaCh = staInfo.channel;
+    const liveStaW = staInfo.widthMhz;
+    const supported = radio.supportedHtmodes?.length
+      ? radio.supportedHtmodes
+      : (liveWireless?.[radio.id]?.iwinfo?.htmodes ?? []);
+
+    if (liveStaCh && String(radio.channel) !== String(liveStaCh)) {
+      devPatch.channel = String(liveStaCh);
+      adjustedChannel = devPatch.channel;
+    }
+    if (liveStaW) {
+      const safeHt = pickCompatibleHtmode(radio.htmode, supported, radio.band, liveStaW, liveStaCh || radio.channel);
+      if (htmodeWidthMhz(radio.htmode) > htmodeWidthMhz(safeHt)) {
+        devPatch.htmode = safeHt;
+        adjustedHtmode = safeHt;
+      }
+    }
+    if (!radio.country || radio.country === '00') {
+      const fb = resolveFallbackCountry(wUci, liveWireless);
+      if (fb) devPatch.country = fb;
+    }
+  }
+
+  await uciSet('wireless', radio.id, devPatch);
   if (radio.ifaceId) {
     await uciSet('wireless', radio.ifaceId, { disabled: enable ? '0' : '1' });
   }
   await uciApplyRollback(95);
+
+  if (enable && radioHasEnabledSta) {
+    setTimeout(() => { syncApSta(radio.id, { noUci: true }).catch(() => {}); }, 3500);
+  }
+
+  return {
+    keptRadioForSta: !enable && radioHasEnabledSta,
+    sharedWithSta: enable && radioHasEnabledSta,
+    adjustedChannel,
+    adjustedHtmode
+  };
 }
 
 /**
  * Scan nearby Wi-Fi networks across all radios using `iwinfo.scan`.
+ * Captures operating channel width (20/40/80/160 MHz) & DFS status for safe AP+STA concurrency.
  */
 export async function scanWifiNetworks(radios) {
   const results = new Map();
@@ -606,7 +886,7 @@ export async function scanWifiNetworks(radios) {
   let lastErr = null;
 
   for (const r of radios) {
-    const targets = [r.activeIfname, r.id].filter(Boolean);
+    const targets = [...new Set([r.activeIfname, r.staIfname, r.id].filter(Boolean))];
     let ok = false;
     for (const dev of targets) {
       try {
@@ -616,20 +896,34 @@ export async function scanWifiNetworks(radios) {
         for (const item of res?.results ?? []) {
           const ssid = item.ssid || '';
           if (!ssid) continue;
+          const ch = item.channel ?? '?';
           const entry = {
             ssid,
             bssid: item.bssid || '',
-            channel: item.channel ?? '?',
+            channel: ch,
+            widthMhz: extractScanWidthMhz(item),
+            isDfs: isDfsChannel(ch),
             signal: Number(item.signal ?? -90),
             locked: !!item?.encryption?.enabled,
             encryption: uciEncFromScan(item.encryption),
             encDesc: item?.encryption?.description || (item?.encryption?.enabled ? 'WPA/WPA2' : 'Open'),
             radioId: r.id,
-            bandLabel: r.bandLabel
+            band: r.band,
+            bandLabel: r.bandLabel,
+            radioHasAp: !!r.configEnabled
           };
           const key = `${ssid}__${r.id}`;
           const prev = results.get(key);
-          if (!prev || entry.signal > prev.signal) results.set(key, entry);
+          if (!prev) {
+            results.set(key, entry);
+          } else if (prev.isDfs && !entry.isDfs && entry.signal >= -78 && entry.signal >= prev.signal - 15) {
+            // Prefer non-DFS BSSID when signal is solid so same-radio AP+STA avoids DFS CAC failure
+            results.set(key, entry);
+          } else if (!prev.isDfs && entry.isDfs && prev.signal >= -78 && prev.signal >= entry.signal - 15) {
+            // Keep existing non-DFS BSSID
+          } else if (entry.signal > prev.signal) {
+            results.set(key, entry);
+          }
         }
         break;
       } catch (e) {
@@ -648,6 +942,8 @@ export async function scanWifiNetworks(radios) {
 
 /**
  * Join an upstream Wi-Fi network as a routed travel repeater (`wwan` DHCP client).
+ * Automatically aligns channel, htmode (channel width), and country code when
+ * sharing the radio with an active Hotspot AP so single-channel AP+STA stays stable!
  */
 export async function joinWifiRepeater(network, key) {
   if (network.locked) {
@@ -655,17 +951,58 @@ export async function joinWifiRepeater(network, key) {
     if (err) throw new Error(err);
   }
 
-  const netUci = (await uciGet('network'))?.values ?? {};
+  const [netUciRaw, wUciRaw, liveWireless] = await Promise.all([
+    uciGet('network').catch(() => ({ values: {} })),
+    uciGet('wireless').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const netUci = netUciRaw?.values ?? {};
+  const wUci = wUciRaw?.values ?? {};
+
   if (!netUci.wwan) {
     await uciAdd('network', 'interface', 'wwan', { proto: 'dhcp' });
   } else {
     await uciSet('network', 'wwan', { proto: 'dhcp' });
   }
 
-  // Ensure the radio hosting the STA client is enabled!
-  await uciSet('wireless', network.radioId, { disabled: '0' });
+  const devCfg = wUci[network.radioId] || {};
+  const liveDev = liveWireless?.[network.radioId] || {};
+  const apOnRadio = radioHasEnabledApInUci(wUci, network.radioId);
 
-  const wUci = (await uciGet('wireless'))?.values ?? {};
+  const devPatch = { disabled: '0' };
+  let adjustedChannel = null;
+  let adjustedHtmode = null;
+  let inheritedCountry = null;
+
+  if (!devCfg.country || devCfg.country === '00') {
+    const fb = resolveFallbackCountry(wUci, liveWireless);
+    if (fb) {
+      devPatch.country = fb;
+      inheritedCountry = fb;
+    }
+  }
+
+  // Same-radio AP+STA concurrency: align channel & cap htmode to upstream AP's width!
+  if (apOnRadio) {
+    const chNum = Number(network.channel);
+    if (Number.isFinite(chNum) && chNum > 0) {
+      if (String(devCfg.channel) !== String(chNum)) {
+        devPatch.channel = String(chNum);
+        adjustedChannel = devPatch.channel;
+      }
+    }
+    const bandInfo = normBand(devCfg, liveDev);
+    const supported = liveDev?.iwinfo?.htmodes ?? [];
+    const targetW = Number(network.widthMhz) || 20;
+    const safeHt = pickCompatibleHtmode(devCfg.htmode || liveDev?.config?.htmode, supported, bandInfo.key, targetW, chNum);
+    if (safeHt && safeHt !== devCfg.htmode && htmodeWidthMhz(devCfg.htmode) > htmodeWidthMhz(safeHt)) {
+      devPatch.htmode = safeHt;
+      adjustedHtmode = safeHt;
+    }
+  }
+
+  await uciSet('wireless', network.radioId, devPatch);
+
   let existingSta = null;
   for (const [id, s] of Object.entries(wUci)) {
     if (s && s['.type'] === 'wifi-iface' && s.mode === 'sta') {
@@ -699,6 +1036,18 @@ export async function joinWifiRepeater(network, key) {
   }
 
   await uciApplyRollback(95);
+
+  if (apOnRadio) {
+    setTimeout(() => { syncApSta(network.radioId, { noUci: true }).catch(() => {}); }, 5000);
+  }
+
+  return {
+    sharedWithAp: apOnRadio,
+    adjustedChannel,
+    adjustedHtmode,
+    inheritedCountry,
+    isDfs: isDfsChannel(network.channel)
+  };
 }
 
 export async function disconnectWifiRepeater(sectionId, forget = false) {
@@ -983,14 +1332,46 @@ export async function cloneMacAddress(ifaceName, mac) {
 }
 
 export async function mirrorDualBandHotspot(sourceRadio, allRadios) {
+  const [wUciRaw, liveWireless] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+  const fallbackCountry = resolveFallbackCountry(wUci, liveWireless);
+  const sharedToNudge = [];
+
   for (const r of allRadios) {
     if (r.id === sourceRadio.id) continue;
-    await uciSet('wireless', r.id, { disabled: sourceRadio.configEnabled ? '0' : '1' });
+    const hasSta = radioHasEnabledStaInUci(wUci, r.id);
+    const enable = !!sourceRadio.configEnabled;
+    const devPatch = { disabled: (!enable && !hasSta) ? '1' : '0' };
+
+    if (enable && hasSta) {
+      sharedToNudge.push(r.id);
+      const staInfo = r.staOnRadio || {};
+      const supported = r.supportedHtmodes?.length
+        ? r.supportedHtmodes
+        : (liveWireless?.[r.id]?.iwinfo?.htmodes ?? []);
+      if (staInfo.channel && String(r.channel) !== String(staInfo.channel)) {
+        devPatch.channel = String(staInfo.channel);
+      }
+      if (staInfo.widthMhz) {
+        const safeHt = pickCompatibleHtmode(r.htmode, supported, r.band, staInfo.widthMhz, staInfo.channel || r.channel);
+        if (htmodeWidthMhz(r.htmode) > htmodeWidthMhz(safeHt)) {
+          devPatch.htmode = safeHt;
+        }
+      }
+      if ((!r.country || r.country === '00') && fallbackCountry) {
+        devPatch.country = fallbackCountry;
+      }
+    }
+
+    await uciSet('wireless', r.id, devPatch);
     const vals = {
       device: r.id,
       mode: 'ap',
       network: sourceRadio.network || 'lan',
-      disabled: sourceRadio.configEnabled ? '0' : '1',
+      disabled: enable ? '0' : '1',
       ssid: sourceRadio.ssid,
       encryption: sourceRadio.encryption,
       key: sourceRadio.encryption === 'none' ? '' : sourceRadio.key,
@@ -1001,6 +1382,10 @@ export async function mirrorDualBandHotspot(sourceRadio, allRadios) {
     else await uciAdd('wireless', 'wifi-iface', `default_${r.id}`, vals);
   }
   await uciApplyRollback(95);
+
+  for (const radioId of sharedToNudge) {
+    setTimeout(() => { syncApSta(radioId, { noUci: true }).catch(() => {}); }, 3500);
+  }
 }
 
 export async function setBridgedApMode(enable) {

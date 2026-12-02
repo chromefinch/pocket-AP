@@ -2,7 +2,10 @@
 
 import { esc, icon, wifiQrPayload } from '../utils/dom.js';
 import { renderQrSvg } from '../utils/qr.js';
-import { saveHotspotRadio, toggleRadioPower, mirrorDualBandHotspot, setBridgedApMode } from '../api/openwrt.js';
+import {
+  saveHotspotRadio, toggleRadioPower, mirrorDualBandHotspot,
+  setBridgedApMode, syncApSta
+} from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
 const ENC_OPTIONS = [
@@ -55,49 +58,98 @@ export const hotspotView = {
       selectedRadioId = radios.find((r) => r.band === '5')?.id || radios[0].id;
     }
     const r = radios.find((x) => x.id === selectedRadioId) || radios[0];
+    const otherRadios = radios.filter((x) => x.id !== r.id);
     const qrText = wifiQrPayload(r.ssid || 'OpenWrt', r.encryption, r.key, r.hidden);
+
+    const statusForRadio = (rad) => {
+      if (rad.apState === 'desync') return { cls: 'crit', text: 'DESYNC • AP Down' };
+      if (rad.apState === 'waiting_sta') return { cls: 'warn', text: 'PAUSED • Waiting for STA' };
+      if (!rad.inSync) {
+        return {
+          cls: 'warn',
+          text: rad.configEnabled ? 'Config ON / Runtime DOWN' : 'Config OFF / Runtime UP'
+        };
+      }
+      if (rad.runtimeUp) return { cls: 'good', text: `LIVE • ${rad.activeIfname}` };
+      if (rad.staOnRadio?.enabled) return { cls: 'info', text: 'AP OFF • STA Active' };
+      return { cls: '', text: 'OFF' };
+    };
+
+    const selectedStatus = statusForRadio(r);
+    const showConcurrencyBanner = !!(r.staOnRadio?.enabled);
+    const needsSyncBtn = !!(r.sharedApSta && (r.apState === 'desync' || r.widthConflict || r.channelConflict));
 
     container.innerHTML = `
       <!-- Radio Overview Cards (Live Runtime vs Config Truth) -->
       <div class="grid-2" style="margin-bottom:4px;">
         ${radios.map((rad) => {
-          const pillCls = !rad.inSync ? 'warn' : rad.runtimeUp ? 'good' : '';
-          const pillText = !rad.inSync
-            ? (rad.configEnabled ? 'Config ON / Runtime DOWN' : 'Config OFF / Runtime UP')
-            : rad.runtimeUp ? `LIVE • ${rad.activeIfname}` : 'OFF';
+          const st = statusForRadio(rad);
+          const widthLabel = rad.liveWidthMhz ? `${rad.liveWidthMhz} MHz` : (rad.htmode || 'Auto');
           return `
             <div class="card" style="cursor:pointer; ${rad.id === r.id ? 'border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-soft);' : ''}" data-select-radio="${esc(rad.id)}">
               <div class="card-header">
                 <div class="card-title">${icon('hotspot')} ${esc(rad.bandLabel)} (${esc(rad.id)})</div>
-                <span class="pill ${pillCls}">${esc(pillText)}</span>
+                <span class="pill ${st.cls}">${esc(st.text)}</span>
               </div>
               <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
                 <div>
                   <div style="font-weight:700; font-size:1rem;">${esc(rad.ssid || '(No SSID)')}</div>
                   <div class="hint">
-                    Channel ${esc(rad.liveChannel)} • ${esc(rad.htmode || 'Auto')} • ${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'}
+                    Ch ${esc(rad.liveChannel)} • ${esc(widthLabel)}${rad.htmode ? ` (${esc(rad.htmode)})` : ''} • ${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'}
                   </div>
-                  ${!rad.inSync ? `
+                  ${rad.staOnRadio?.enabled ? `
+                    <div class="hint" style="color:${rad.sharedApSta ? 'var(--warn)' : 'var(--accent)'}; margin-top:2px;">
+                      Wi-Fi Client on this radio: <strong>${esc(rad.staOnRadio.ssid || 'Repeater')}</strong>${rad.staOnRadio.channel ? ` (Ch ${esc(rad.staOnRadio.channel)}${rad.staOnRadio.widthMhz ? ` • ${rad.staOnRadio.widthMhz} MHz` : ''})` : ''}
+                    </div>
+                  ` : ''}
+                  ${!rad.inSync && rad.apState !== 'desync' ? `
                     <div class="hint" style="color:var(--warn);">
                       Radio disabled=${rad.radioDisabled ? '1' : '0'} • AP (${esc(rad.ifaceId || 'none')}) disabled=${rad.ifaceDisabled ? '1' : '0'}
                     </div>
                   ` : ''}
                 </div>
-                <button type="button" class="btn btn-sm ${rad.runtimeUp ? 'btn-danger' : 'btn-primary'}" data-toggle-radio="${esc(rad.id)}" data-enable="${rad.runtimeUp ? '0' : '1'}">
-                  ${rad.runtimeUp ? 'Stop AP' : 'Start AP'}
-                </button>
+                <div style="display:flex; gap:6px; flex-shrink:0;">
+                  ${rad.sharedApSta && (rad.apState === 'desync' || rad.widthConflict || rad.channelConflict) ? `
+                    <button type="button" class="btn btn-sm" data-resync-radio="${esc(rad.id)}" title="Sync AP channel & width with upstream Wi-Fi Client">Resync</button>
+                  ` : ''}
+                  <button type="button" class="btn btn-sm ${rad.configEnabled ? 'btn-danger' : 'btn-primary'}" data-toggle-radio="${esc(rad.id)}" data-enable="${rad.configEnabled ? '0' : '1'}">
+                    ${rad.configEnabled ? 'Stop AP' : 'Start AP'}
+                  </button>
+                </div>
               </div>
             </div>
           `;
         }).join('')}
       </div>
 
+      ${showConcurrencyBanner ? `
+        <div class="banner ${r.apState === 'desync' || r.widthConflict || r.dfsConflict ? 'warn' : 'info'}" style="margin-bottom:4px;">
+          ${icon('alert')}
+          <div style="flex:1;">
+            <strong>${r.sharedApSta ? 'Shared-Radio AP+STA Active' : 'Wi-Fi Client Active on This Radio'} (${esc(r.bandLabel)} / <code>${esc(r.id)}</code>):</strong>
+            Upstream <strong>${esc(r.staOnRadio.ssid || 'Wi-Fi Client')}</strong> is using this radio${r.staOnRadio.channel ? ` on <strong>Ch ${esc(r.staOnRadio.channel)}</strong>` : ''}${r.staOnRadio.widthMhz ? ` (<strong>${r.staOnRadio.widthMhz} MHz</strong>)` : ''}.
+            ${r.sharedApSta ? `
+              Single-radio hardware locks both AP and Client to the same channel and compatible width — Pocket-AP auto-aligns these on save, and the AP pauses whenever the upstream client scans or disconnects.
+            ` : `
+              Disabling the AP here keeps <code>${esc(r.id)}</code> powered on for your Wi-Fi Client.
+            `}
+            ${r.widthConflict ? `<div style="margin-top:4px; color:var(--crit);"><strong>Channel Width Mismatch:</strong> Configured <code>${esc(r.htmode)}</code> is wider than the upstream AP (${r.staOnRadio.widthMhz} MHz), which can break AP+STA concurrency. Click <strong>Auto-Sync AP+STA</strong> to align.</div>` : ''}
+            ${r.dfsConflict ? `<div style="margin-top:4px; color:var(--warn);"><strong>DFS Channel (${esc(r.staOnRadio.channel)}):</strong> Upstream AP is on a radar-protected 5 GHz DFS channel; same-radio AP hosting may be unstable.</div>` : ''}
+            ${r.apState === 'desync' ? `<div style="margin-top:4px; color:var(--crit);"><strong>AP Link Down (Desync):</strong> Wi-Fi Client is connected, but <code>${esc(r.activeIfname)}</code> has no carrier. Click <strong>Auto-Sync AP+STA</strong> to recover.</div>` : ''}
+            ${otherRadios.length > 0 ? `<div class="hint" style="margin-top:4px;">Tip: For maximum throughput and zero AP interruptions, run your Hotspot on <strong>${esc(otherRadios[0].bandLabel)}</strong> (<code>${esc(otherRadios[0].id)}</code>) while Wi-Fi Client uses <strong>${esc(r.bandLabel)}</strong> (Cross-Band Mode).</div>` : ''}
+          </div>
+          ${needsSyncBtn ? `
+            <button type="button" class="btn btn-sm btn-primary" id="btn-hs-resync" data-resync-radio="${esc(r.id)}">Auto-Sync AP+STA</button>
+          ` : ''}
+        </div>
+      ` : ''}
+
       <!-- Selected Radio Configuration Card -->
       <div class="card">
         <div class="card-header">
           <div class="card-title">${icon('hotspot')} Configure ${esc(r.bandLabel)} Hotspot — <code>${esc(r.id)}</code></div>
-          <span class="pill ${r.runtimeUp ? 'good' : ''}">
-            ${r.runtimeUp ? `Live on ${esc(r.activeIfname)} (${esc(r.bssid || 'active')})` : 'Stopped'}
+          <span class="pill ${selectedStatus.cls}">
+            ${r.runtimeUp ? `Live on ${esc(r.activeIfname)} (${esc(r.bssid || 'active')})` : esc(selectedStatus.text)}
           </span>
         </div>
 
@@ -229,9 +281,36 @@ export const hotspotView = {
     // Radio selector cards
     container.querySelectorAll('[data-select-radio]').forEach((card) => {
       card.addEventListener('click', (e) => {
-        if (e.target.closest('[data-toggle-radio]')) return;
+        if (e.target.closest('[data-toggle-radio], [data-resync-radio]')) return;
         selectedRadioId = card.dataset.selectRadio;
         this.render(container, state, { refresh });
+      });
+    });
+
+    // Resync AP+STA buttons
+    container.querySelectorAll('[data-resync-radio]').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const radioId = btn.dataset.resyncRadio;
+        btn.disabled = true;
+        const orig = btn.textContent;
+        btn.textContent = 'Syncing…';
+        try {
+          const res = await syncApSta(radioId, { force: true });
+          const msg = res?.action === 'reconciled_uci'
+            ? `Synced ${radioId} channel & width to match upstream Wi-Fi Client.`
+            : res?.action === 'nudged'
+              ? `Recovered ${radioId} Hotspot AP link via hostapd resync.`
+              : res?.action === 'restarted_radio'
+                ? `Restarted ${radioId} to recover AP+STA link.`
+                : `${radioId} AP+STA already in sync.`;
+          pushToast(msg, 'good', 5000);
+          setTimeout(refresh, 2200);
+        } catch (err) {
+          pushToast(`AP+STA resync failed: ${err.message}`, 'crit');
+          btn.disabled = false;
+          btn.textContent = orig;
+        }
       });
     });
 
@@ -245,9 +324,18 @@ export const hotspotView = {
         btn.disabled = true;
         btn.textContent = enable ? 'Starting…' : 'Stopping…';
         try {
-          await toggleRadioPower(target, enable);
+          const info = await toggleRadioPower(target, enable);
+          if (info?.keptRadioForSta) {
+            pushToast(`Stopped ${target.bandLabel} AP (kept ${target.id} active for Wi-Fi Client).`, 'info', 5500);
+          } else if (info?.adjustedChannel || info?.adjustedHtmode) {
+            const bits = [
+              info.adjustedChannel ? `Ch ${info.adjustedChannel}` : '',
+              info.adjustedHtmode ? info.adjustedHtmode : ''
+            ].filter(Boolean).join(' • ');
+            pushToast(`Aligned ${target.id} (${bits}) to match active Wi-Fi Client.`, 'info', 6000);
+          }
           openRollback(`${enable ? 'Enable' : 'Disable'} ${target.bandLabel} Hotspot (${target.id})`, 90);
-          setTimeout(refresh, 1800);
+          setTimeout(refresh, 2200);
         } catch (err) {
           pushToast(`Failed to toggle ${target.id}: ${err.message}`, 'crit');
           btn.disabled = false;
@@ -307,7 +395,7 @@ export const hotspotView = {
       btn.disabled = true;
       btn.textContent = 'Applying…';
       try {
-        await saveHotspotRadio(r, {
+        const info = await saveHotspotRadio(r, {
           enabled: f.enabled.checked,
           ssid: f.ssid.value,
           encryption: f.encryption.value,
@@ -321,8 +409,17 @@ export const hotspotView = {
           wmm: f.wmm.checked,
           roaming: f.roaming.checked
         });
+        if (info?.keptRadioForSta) {
+          pushToast(`Disabled ${r.bandLabel} AP while keeping ${r.id} up for Wi-Fi Client.`, 'info', 5500);
+        } else if (info?.adjustedChannel || info?.adjustedHtmode) {
+          const bits = [
+            info.adjustedChannel ? `Ch ${info.adjustedChannel}` : '',
+            info.adjustedHtmode ? info.adjustedHtmode : ''
+          ].filter(Boolean).join(' • ');
+          pushToast(`Auto-synced ${r.id} (${bits}) for same-radio AP+STA stability.`, 'info', 6000);
+        }
         openRollback(`Update ${r.bandLabel} Hotspot (${r.id})`, 90);
-        setTimeout(refresh, 2000);
+        setTimeout(refresh, 2200);
       } catch (err) {
         pushToast(err.message || 'Failed to save hotspot configuration.', 'crit');
         btn.disabled = false;

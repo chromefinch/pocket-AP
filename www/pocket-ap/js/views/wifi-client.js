@@ -4,7 +4,7 @@ import { esc, icon, fmtUptime, renderSignalBars } from '../utils/dom.js';
 import {
   scanWifiNetworks, joinWifiRepeater, disconnectWifiRepeater, runDiagnostic,
   saveWifiProfiles, setDnsRebindProtection, cloneMacAddress,
-  startPortalMode, stopPortalMode, probePortalMode
+  startPortalMode, stopPortalMode, probePortalMode, syncApSta
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -37,6 +37,8 @@ export const wifiClientView = {
     const savedProfiles = snap.travel?.wifiProfiles ?? [];
     const ownSsids = new Set(snap.radios.map((r) => r.ssid).filter(Boolean));
     const rebindOn = snap.travel?.rebindProtection !== false;
+    const radioById = new Map(snap.radios.map((r) => [r.id, r]));
+    const staNeedsSync = !!(sta.sharedWithAp && (sta.apStateOnRadio === 'desync' || sta.widthConflict || sta.channelConflict));
 
     const findSaved = (ssid, radioId) =>
       savedProfiles.find((p) => p.ssid === ssid && (!radioId || p.radioId === radioId)) ||
@@ -62,8 +64,8 @@ export const wifiClientView = {
             <div class="grid-2" style="margin-bottom:14px;">
               <div class="kv-box">
                 <div class="kv-row"><span class="kv-k">Upstream SSID</span><span class="kv-v">${esc(sta.ssid || '—')}</span></div>
-                <div class="kv-row"><span class="kv-k">Radio / Iface</span><span class="kv-v">${esc(sta.device || '—')} ${sta.ifname ? `(${esc(sta.ifname)})` : ''}</span></div>
-                <div class="kv-row"><span class="kv-k">Signal</span><span class="kv-v">${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'}</span></div>
+                <div class="kv-row"><span class="kv-k">Radio / Channel</span><span class="kv-v">${esc(sta.device || '—')} ${sta.bandLabel ? `(${esc(sta.bandLabel)})` : ''} ${sta.channel ? `• Ch ${esc(sta.channel)}` : ''}${sta.widthMhz ? ` • ${sta.widthMhz} MHz` : ''}${sta.isDfs ? ' <span class="pill warn" style="margin-left:4px;">DFS</span>' : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Signal / Mode</span><span class="kv-v">${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'} ${sta.crossBandOptimal ? '<span class="pill good" style="margin-left:6px;">Cross-Band</span>' : sta.sharedWithAp ? `<span class="pill ${staNeedsSync || sta.isDfs ? 'warn' : 'info'}" style="margin-left:6px;">Shared AP+STA</span>` : ''}</span></div>
               </div>
               <div class="kv-box">
                 <div class="kv-row"><span class="kv-k">WWAN IPv4</span><span class="kv-v">${esc(sta.ipv4 || 'Pending DHCP')}</span></div>
@@ -71,6 +73,23 @@ export const wifiClientView = {
                 <div class="kv-row"><span class="kv-k">Uptime</span><span class="kv-v">${sta.wwanUp ? esc(fmtUptime(sta.uptime)) : '—'}</span></div>
               </div>
             </div>
+
+            ${sta.sharedWithAp && (staNeedsSync || sta.isDfs) ? `
+              <div class="banner warn" style="margin-bottom:14px;">
+                ${icon('alert')}
+                <div style="flex:1;">
+                  <strong>Same-Radio AP+STA Concurrency Notice (<code>${esc(sta.device)}</code>):</strong>
+                  ${sta.apStateOnRadio === 'desync'
+                    ? 'Hotspot AP link on this radio is down while Wi-Fi Client is connected. Click <strong>Resync AP+STA</strong> to recover.'
+                    : sta.widthConflict
+                      ? `Hotspot channel width exceeds the upstream AP (${sta.widthMhz} MHz). Click <strong>Resync AP+STA</strong> to align.`
+                      : sta.isDfs
+                        ? `Upstream AP is on DFS channel ${esc(sta.channel)}. For best stability, connect on the other band or a non-DFS channel.`
+                        : 'Radio channel differs from upstream STA channel. Click <strong>Resync AP+STA</strong> to align.'}
+                </div>
+                ${staNeedsSync ? `<button type="button" class="btn btn-sm btn-primary" id="btn-sta-resync">Resync AP+STA</button>` : ''}
+              </div>
+            ` : ''}
 
             <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px;">
               ${portal.active ? `
@@ -117,8 +136,16 @@ export const wifiClientView = {
               <div class="card-grid">
                 ${scanResults.map((n, idx) => {
                   const isOwn = ownSsids.has(n.ssid);
-                  const isConnected = sta.wwanUp && sta.ssid === n.ssid;
+                  const isConnected = sta.wwanUp && sta.ssid === n.ssid && sta.device === n.radioId;
                   const saved = findSaved(n.ssid, n.radioId);
+                  const targetRadio = radioById.get(n.radioId);
+                  const willShare = !!targetRadio?.configEnabled;
+                  const anyOtherApOn = snap.radios.some((r) => r.id !== n.radioId && r.configEnabled);
+                  const modeHint = willShare
+                    ? 'Shared Radio (auto-syncs Ch & Width)'
+                    : anyOtherApOn
+                      ? 'Cross-Band (Optimal)'
+                      : 'Dedicated Radio';
                   return `
                     <form class="wifi-card ${isConnected ? 'connected' : ''}" data-join-idx="${idx}">
                       <div class="wifi-card-head">
@@ -127,15 +154,19 @@ export const wifiClientView = {
                           ? '<span class="pill good">Connected</span>'
                           : isOwn
                             ? '<span class="pill warn">Own AP</span>'
-                            : saved
-                              ? '<span class="pill accent">Saved</span>'
-                              : ''}
+                            : n.isDfs && willShare
+                              ? '<span class="pill warn" title="5 GHz DFS channel on shared AP+STA radio">DFS</span>'
+                              : saved
+                                ? '<span class="pill accent">Saved</span>'
+                                : ''}
                       </div>
 
                       <div class="wifi-meta-grid">
-                        <div class="wifi-meta-k">Band / Ch</div><div>${esc(n.bandLabel)} • Ch ${esc(n.channel)}</div>
+                        <div class="wifi-meta-k">Band / Ch</div><div>${esc(n.bandLabel)} • Ch ${esc(n.channel)}${n.isDfs ? ' (DFS)' : ''}</div>
+                        <div class="wifi-meta-k">Width</div><div>${n.widthMhz ? `${n.widthMhz} MHz` : '20 MHz'}</div>
                         <div class="wifi-meta-k">RSSI</div><div>${renderSignalBars(n.signal)} <span class="mono">${n.signal} dBm</span></div>
                         <div class="wifi-meta-k">Security</div><div>${n.locked ? esc(n.encDesc) : 'Open'}</div>
+                        <div class="wifi-meta-k">Radio</div><div style="color:${willShare ? 'var(--warn)' : 'var(--good)'};">${esc(modeHint)}</div>
                       </div>
 
                       <div class="field" style="margin-bottom:4px;">
@@ -179,6 +210,7 @@ export const wifiClientView = {
                       </div>
                       <div class="wifi-meta-grid">
                         <div class="wifi-meta-k">Radio</div><div class="mono">${esc(p.radioId)}</div>
+                        ${p.channel || p.widthMhz ? `<div class="wifi-meta-k">Ch / Width</div><div>${p.channel ? `Ch ${esc(p.channel)}` : '—'}${p.widthMhz ? ` • ${p.widthMhz} MHz` : ''}</div>` : ''}
                         <div class="wifi-meta-k">Security</div><div>${p.locked ? esc(p.encryption) : 'Open'}</div>
                       </div>
                       <div class="wifi-card-actions">
@@ -297,6 +329,43 @@ export const wifiClientView = {
       });
     });
 
+    // Resync AP+STA button
+    container.querySelector('#btn-sta-resync')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Syncing…';
+      try {
+        const res = await syncApSta(sta.device, { force: true });
+        pushToast(
+          res?.action === 'noop'
+            ? 'AP+STA concurrency already in sync.'
+            : `Synced ${sta.device} AP+STA (${res?.action || 'ok'}).`,
+          'good',
+          5000
+        );
+        setTimeout(refresh, 2200);
+      } catch (err) {
+        pushToast(`Resync failed: ${err.message}`, 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Resync AP+STA';
+      }
+    });
+
+    const notifyJoinResult = (net, info) => {
+      if (!info) return;
+      if (info.sharedWithAp) {
+        const synced = [
+          info.adjustedChannel ? `Ch ${info.adjustedChannel}` : '',
+          info.adjustedHtmode ? info.adjustedHtmode : ''
+        ].filter(Boolean).join(' • ');
+        if (info.isDfs) {
+          pushToast(`Shared AP+STA on DFS Ch ${net.channel} (${synced || 'synced'}). If unstable, use the other band for Hotspot.`, 'warn', 7000);
+        } else if (synced) {
+          pushToast(`Auto-synced ${net.radioId} (${synced}) so Hotspot & Wi-Fi Client run cleanly together.`, 'info', 6000);
+        }
+      }
+    };
+
     // Helper to upsert profile in /etc/pocket-ap/wifi-profiles.json
     const upsertProfile = async (net, key) => {
       const next = savedProfiles.filter((p) => !(p.ssid === net.ssid && p.radioId === net.radioId));
@@ -304,6 +373,8 @@ export const wifiClientView = {
         ssid: net.ssid,
         radioId: net.radioId,
         bandLabel: net.bandLabel,
+        channel: net.channel ?? null,
+        widthMhz: net.widthMhz ?? null,
         encryption: net.locked ? net.encryption : 'none',
         key: net.locked ? key : '',
         locked: !!net.locked,
@@ -325,7 +396,8 @@ export const wifiClientView = {
         submitBtn.textContent = 'Connecting…';
         try {
           await upsertProfile(net, key);
-          await joinWifiRepeater(net, key);
+          const info = await joinWifiRepeater(net, key);
+          notifyJoinResult(net, info);
           openRollback(`Join upstream Wi-Fi "${net.ssid}"`, 90);
           setTimeout(refresh, 2500);
         } catch (err) {
@@ -357,7 +429,8 @@ export const wifiClientView = {
         btn.disabled = true;
         btn.textContent = 'Connecting…';
         try {
-          await joinWifiRepeater(p, p.key || '');
+          const info = await joinWifiRepeater(p, p.key || '');
+          notifyJoinResult(p, info);
           openRollback(`Switch Wi-Fi repeater to "${p.ssid}"`, 90);
           setTimeout(refresh, 2500);
         } catch (err) {

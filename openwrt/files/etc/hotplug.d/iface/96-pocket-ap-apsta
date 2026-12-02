@@ -1,0 +1,11 @@
+#!/bin/sh
+# Pocket-AP hotplug hook: when wwan (Wi-Fi Client) comes up, verify that any
+# co-located Hotspot AP on the same radio came up cleanly with a compatible
+# channel & channel width (htmode), recovering automatically if hostapd failed
+# due to width mismatch or OpenWrt 25.12 BSS reload desync.
+[ "$ACTION" = "ifup" ] || exit 0
+[ "$INTERFACE" = "wwan" ] || exit 0
+[ -x /usr/libexec/pocket-ap-apsta ] || exit 0
+
+( sleep 3; /usr/libexec/pocket-ap-apsta sync >/dev/null 2>&1 ) &
+exit 0
