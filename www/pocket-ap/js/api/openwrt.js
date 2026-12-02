@@ -1250,6 +1250,10 @@ export function getRealtimeStats(mode = 'interface', device = 'br-lan') {
   return ubusCall('luci', 'getRealtimeStats', { mode, device });
 }
 
+export function getRfStats() {
+  return ubusCall('pocket-ap', 'rf_stats', {});
+}
+
 export async function saveSystemSettings(sectionId, cfg) {
   await uciSet('system', sectionId, {
     hostname: cfg.hostname.trim() || 'OpenWrt',

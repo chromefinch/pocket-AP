@@ -904,6 +904,112 @@ tbody tr:hover { background: var(--surface-alt); }
 }
 .chart-svg { width: 100%; height: 220px; display: block; }
 
+/* RF & Travel Telemetry (Data Usage) */
+.rf-grid-5 {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+.rf-metric-card {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.rf-metric-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rf-metric-val {
+  font-size: 1.22rem;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+}
+.rf-metric-sub {
+  font-size: 0.77rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.rf-metric-diag {
+  margin-top: auto;
+  padding-top: 6px;
+  font-size: 0.74rem;
+  color: var(--text-dim);
+  border-top: 1px dashed var(--border);
+}
+.ap-radio-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.ap-radio-box {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ap-radio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ap-radio-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+.talker-bar {
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+  margin-top: 4px;
+  min-width: 80px;
+}
+.talker-bar-fill {
+  height: 100%;
+  background: var(--accent);
+  border-radius: var(--radius-pill);
+  transition: width 0.25s ease;
+}
+.talker-bar-fill.hog {
+  background: var(--warn);
+}
+.rank-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 700;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.rank-badge.top {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
 /* Modal */
 .modal-backdrop {
   position: fixed;
@@ -968,6 +1074,10 @@ tbody tr:hover { background: var(--surface-alt); }
 .toast.crit { border-left-color: var(--crit); }
 
 /* Responsive */
+@media (max-width: 1240px) {
+  .rf-grid-5 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
 @media (max-width: 1080px) {
   .raspap-topo {
     grid-template-columns: 1fr;
@@ -976,6 +1086,7 @@ tbody tr:hover { background: var(--surface-alt); }
   .topo-side, .topo-bus { display: none; }
   .clients-mobile { display: flex; }
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rf-grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 @media (max-width: 820px) {
@@ -986,4 +1097,8 @@ tbody tr:hover { background: var(--surface-alt); }
   .main-col { margin-left: 0; }
   .grid-2, .grid-3, .form-grid { grid-template-columns: 1fr; }
   .content { padding: 14px; }
+}
+
+@media (max-width: 600px) {
+  .rf-grid-5 { grid-template-columns: 1fr; }
 }

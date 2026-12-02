@@ -467,10 +467,12 @@ function readApStaState() {
 						ifname,
 						phy: it.wiphy != null ? `phy${it.wiphy}` : '',
 						type: iftype == 3 ? 'AP' : iftype == 2 ? 'managed' : `${iftype}`,
+						ssid: it.ssid ?? '',
 						channel: ch,
 						freq,
 						width_mhz: wMhz,
 						center1: it.center_freq1 ? +it.center_freq1 : freq,
+						txpower_dbm: it.wiphy_tx_power_level != null ? (+it.wiphy_tx_power_level / 100.0) : null,
 						carrier: car == '1',
 						is_dfs: ch != null && ch >= 52 && ch <= 144
 					};
@@ -512,10 +514,12 @@ function readApStaState() {
 				ifname: curIf,
 				phy: curPhy,
 				type: '',
+				ssid: '',
 				channel: null,
 				freq: null,
 				width_mhz: null,
 				center1: null,
+				txpower_dbm: null,
 				carrier: car == '1',
 				is_dfs: false
 			};
@@ -525,6 +529,11 @@ function readApStaState() {
 		let mType = match(line, /^\s+type\s+(\S+)/);
 		if (mType) {
 			ifaces[curIf].type = mType[1];
+			continue;
+		}
+		let mSsid = match(line, /^\s+ssid\s+(.+)$/);
+		if (mSsid) {
+			ifaces[curIf].ssid = trim(mSsid[1]);
 			continue;
 		}
 		let mCh = match(line, /^\s+channel\s+(\d+)\s+\((\d+)\s*MHz\)/);
@@ -541,6 +550,372 @@ function readApStaState() {
 		}
 	}
 	return { interfaces: ifaces };
+}
+
+// ---- Passive RF & Station Telemetry (zero RF probing, nl80211 + sysfs) ------
+
+const SURVEY_CACHE_TTL_SEC = 30;
+let surveyCache = {};
+
+function readUptimeSec() {
+	let raw = readTrim('/proc/uptime');
+	if (!raw) return 0;
+	let parts = split(raw, /\s+/);
+	return parts[0] ? +parts[0] : 0;
+}
+
+function freqToBand(freq) {
+	if (!freq) return '';
+	if (freq >= 5925) return '6 GHz';
+	if (freq >= 5000) return '5 GHz';
+	if (freq >= 2400) return '2.4 GHz';
+	return '';
+}
+
+function readSysfsCounter(ifname, counter) {
+	let v = readTrim(`/sys/class/net/${ifname}/statistics/${counter}`);
+	return (v != null && match(v, /^\d+$/)) ? +v : 0;
+}
+
+function readSysfsNetStats(ifname) {
+	return {
+		rx_bytes: readSysfsCounter(ifname, 'rx_bytes'),
+		tx_bytes: readSysfsCounter(ifname, 'tx_bytes'),
+		rx_packets: readSysfsCounter(ifname, 'rx_packets'),
+		tx_packets: readSysfsCounter(ifname, 'tx_packets'),
+		rx_dropped: readSysfsCounter(ifname, 'rx_dropped'),
+		tx_dropped: readSysfsCounter(ifname, 'tx_dropped'),
+		rx_errors: readSysfsCounter(ifname, 'rx_errors'),
+		tx_errors: readSysfsCounter(ifname, 'tx_errors')
+	};
+}
+
+function formatNlBitrate(br) {
+	if (!br || type(br) != 'object') return { mbps: null, label: '' };
+	let raw100k = br.bitrate32 ?? br.bitrate ?? 0;
+	let mbps = raw100k > 0 ? +(sprintf('%.1f', +raw100k / 10.0)) : null;
+
+	let mode = '';
+	if (br.eht_mcs != null) {
+		mode = `EHT-MCS ${br.eht_mcs}` + (br.eht_nss ? ` ${br.eht_nss}x` : '');
+	} else if (br.he_mcs != null) {
+		mode = `HE-MCS ${br.he_mcs}` + (br.he_nss ? ` ${br.he_nss}x` : '');
+	} else if (br.vht_mcs != null) {
+		mode = `VHT-MCS ${br.vht_mcs}` + (br.vht_nss ? ` ${br.vht_nss}x` : '');
+	} else if (br.mcs != null) {
+		mode = `HT-MCS ${br.mcs}`;
+	}
+
+	let width = '';
+	if (br.width_320) width = '320MHz';
+	else if (br.width_160) width = '160MHz';
+	else if (br.width_80p80) width = '80+80MHz';
+	else if (br.width_80) width = '80MHz';
+	else if (br.width_40 || br['40_mhz_width']) width = '40MHz';
+	else if (br.width_10) width = '10MHz';
+	else if (br.width_5) width = '5MHz';
+	else if (length(mode)) width = '20MHz';
+
+	let parts = [];
+	if (length(mode)) push(parts, mode);
+	if (length(width)) push(parts, width);
+	if (br.short_gi) push(parts, 'SGI');
+	return { mbps, label: join(' ', parts) };
+}
+
+function readSurveyCached(ifname, freq) {
+	let now = time();
+	let prev = surveyCache[ifname];
+	if (prev && (now - prev.at) < SURVEY_CACHE_TTL_SEC && prev.freq == freq) {
+		return {
+			noise_dbm: prev.noise_dbm,
+			busy_pct: prev.busy_pct,
+			time_ms: prev.time_ms,
+			busy_ms: prev.busy_ms,
+			rx_ms: prev.rx_ms,
+			tx_ms: prev.tx_ms,
+			age_sec: now - prev.at
+		};
+	}
+
+	let chosen = null;
+	if (nl80211Mod) {
+		try {
+			let list = nl80211Mod.request(
+				nl80211Mod.const.NL80211_CMD_GET_SURVEY,
+				nl80211Mod.const.NLM_F_DUMP,
+				{ dev: ifname }
+			);
+			if (type(list) == 'array') {
+				for (let item in list) {
+					let si = item?.survey_info;
+					if (!si) continue;
+					if (freq && +si.frequency == +freq) {
+						chosen = si;
+						break;
+					}
+					if (!chosen || (+si.time || 0) > (+chosen.time || 0)) {
+						chosen = si;
+					}
+				}
+			}
+		} catch (e) {}
+	}
+
+	if (!chosen) {
+		return prev ? {
+			noise_dbm: prev.noise_dbm,
+			busy_pct: prev.busy_pct,
+			time_ms: prev.time_ms,
+			busy_ms: prev.busy_ms,
+			rx_ms: prev.rx_ms,
+			tx_ms: prev.tx_ms,
+			age_sec: now - prev.at
+		} : {
+			noise_dbm: null,
+			busy_pct: null,
+			time_ms: null,
+			busy_ms: null,
+			rx_ms: null,
+			tx_ms: null,
+			age_sec: null
+		};
+	}
+
+	let noiseDbm = chosen.noise != null ? +chosen.noise : null;
+	let timeMs = chosen.time != null ? +chosen.time : null;
+	let busyMs = chosen.busy != null ? +chosen.busy : null;
+	let rxMs = chosen.time_rx != null ? +chosen.time_rx : null;
+	let txMs = chosen.time_tx != null ? +chosen.time_tx : null;
+
+	let busyPct = null;
+	if (prev && prev.freq == freq && timeMs != null && prev.time_ms != null && busyMs != null && prev.busy_ms != null && timeMs > prev.time_ms && busyMs >= prev.busy_ms) {
+		let pct = ((busyMs - prev.busy_ms) * 100.0) / (timeMs - prev.time_ms);
+		if (pct < 0) pct = 0;
+		if (pct > 100) pct = 100;
+		busyPct = +(sprintf('%.1f', pct));
+	} else if (timeMs != null && timeMs > 0 && busyMs != null) {
+		let pct = (busyMs * 100.0) / timeMs;
+		if (pct < 0) pct = 0;
+		if (pct > 100) pct = 100;
+		busyPct = +(sprintf('%.1f', pct));
+	}
+
+	surveyCache[ifname] = {
+		at: now,
+		freq,
+		noise_dbm: noiseDbm,
+		busy_pct: busyPct,
+		time_ms: timeMs,
+		busy_ms: busyMs,
+		rx_ms: rxMs,
+		tx_ms: txMs
+	};
+
+	return {
+		noise_dbm: noiseDbm,
+		busy_pct: busyPct,
+		time_ms: timeMs,
+		busy_ms: busyMs,
+		rx_ms: rxMs,
+		tx_ms: txMs,
+		age_sec: 0
+	};
+}
+
+function readStationsFallback(ifname, noiseDbm) {
+	let iwBin = access('/usr/sbin/iw') ? '/usr/sbin/iw' : (access('/sbin/iw') ? '/sbin/iw' : null);
+	if (!iwBin) return [];
+	let fd = popen(`${iwBin} dev ${shellquote(ifname)} station dump 2>/dev/null`);
+	if (!fd) return [];
+	let raw = fd.read('all') ?? '';
+	fd.close();
+	if (!length(raw)) return [];
+
+	let out = [];
+	let cur = null;
+	for (let line in split(raw, '\n')) {
+		let mSta = match(line, /^Station\s+([0-9a-fA-F:]{17})\b/);
+		if (mSta) {
+			if (cur) push(out, cur);
+			cur = {
+				mac: uc(mSta[1]),
+				rx_bytes: 0,
+				tx_bytes: 0,
+				rx_packets: 0,
+				tx_packets: 0,
+				tx_retries: 0,
+				tx_failed: 0,
+				beacon_loss: 0,
+				rx_drop_misc: 0,
+				signal_dbm: null,
+				signal_avg_dbm: null,
+				beacon_signal_avg_dbm: null,
+				noise_dbm: noiseDbm,
+				snr_db: null,
+				tx_bitrate_mbps: null,
+				tx_bitrate_label: '',
+				rx_bitrate_mbps: null,
+				rx_bitrate_label: '',
+				expected_throughput_mbps: null,
+				connected_time: 0,
+				inactive_time_ms: 0,
+				rx_duration_us: 0,
+				tx_duration_us: 0
+			};
+			continue;
+		}
+		if (!cur) continue;
+		let m = match(line, /^\s+([^:]+):\s*(.+)$/);
+		if (!m) continue;
+		let k = trim(m[1]);
+		let v = trim(m[2]);
+		if (k == 'rx bytes') cur.rx_bytes = +v || 0;
+		else if (k == 'tx bytes') cur.tx_bytes = +v || 0;
+		else if (k == 'rx packets') cur.rx_packets = +v || 0;
+		else if (k == 'tx packets') cur.tx_packets = +v || 0;
+		else if (k == 'tx retries') cur.tx_retries = +v || 0;
+		else if (k == 'tx failed') cur.tx_failed = +v || 0;
+		else if (k == 'beacon loss') cur.beacon_loss = +v || 0;
+		else if (k == 'rx drop misc') cur.rx_drop_misc = +v || 0;
+		else if (k == 'inactive time') cur.inactive_time_ms = +(match(v, /(\d+)/)?.[1] ?? 0);
+		else if (k == 'connected time') cur.connected_time = +(match(v, /(\d+)/)?.[1] ?? 0);
+		else if (k == 'signal') {
+			let ms = match(v, /^(-?\d+)/);
+			if (ms) cur.signal_dbm = +ms[1];
+		} else if (k == 'signal avg') {
+			let ms = match(v, /^(-?\d+)/);
+			if (ms) cur.signal_avg_dbm = +ms[1];
+		} else if (k == 'beacon signal avg') {
+			let ms = match(v, /^(-?\d+)/);
+			if (ms) cur.beacon_signal_avg_dbm = +ms[1];
+		} else if (k == 'tx bitrate') {
+			let mb = match(v, /^([\d.]+)\s*MBit\/s\s*(.*)$/);
+			if (mb) {
+				cur.tx_bitrate_mbps = +mb[1];
+				cur.tx_bitrate_label = trim(mb[2]);
+			}
+		} else if (k == 'rx bitrate') {
+			let mb = match(v, /^([\d.]+)\s*MBit\/s\s*(.*)$/);
+			if (mb) {
+				cur.rx_bitrate_mbps = +mb[1];
+				cur.rx_bitrate_label = trim(mb[2]);
+			}
+		} else if (k == 'expected throughput') {
+			let me = match(v, /^([\d.]+)/);
+			if (me) cur.expected_throughput_mbps = +me[1];
+		}
+	}
+	if (cur) push(out, cur);
+	for (let s in out) {
+		if (s.signal_avg_dbm == null) s.signal_avg_dbm = s.signal_dbm;
+		if (s.signal_avg_dbm != null && noiseDbm != null) s.snr_db = s.signal_avg_dbm - noiseDbm;
+	}
+	return out;
+}
+
+function readStations(ifname, noiseDbm) {
+	if (nl80211Mod) {
+		try {
+			let list = nl80211Mod.request(
+				nl80211Mod.const.NL80211_CMD_GET_STATION,
+				nl80211Mod.const.NLM_F_DUMP,
+				{ dev: ifname }
+			);
+			if (type(list) == 'array') {
+				let out = [];
+				for (let st in list) {
+					let si = st?.sta_info;
+					if (!si) continue;
+					let txBr = formatNlBitrate(si.tx_bitrate);
+					let rxBr = formatNlBitrate(si.rx_bitrate);
+					let sig = si.signal != null ? +si.signal : null;
+					let sigAvg = si.signal_avg != null ? +si.signal_avg : sig;
+					let snr = (sigAvg != null && noiseDbm != null) ? (sigAvg - noiseDbm) : null;
+					let expThr = (si.expected_throughput != null && +si.expected_throughput > 0)
+						? +(sprintf('%.1f', +si.expected_throughput / 1024.0))
+						: null;
+					push(out, {
+						mac: uc(st.mac ?? ''),
+						rx_bytes: +(si.rx_bytes64 ?? si.rx_bytes ?? 0),
+						tx_bytes: +(si.tx_bytes64 ?? si.tx_bytes ?? 0),
+						rx_packets: +(si.rx_packets ?? 0),
+						tx_packets: +(si.tx_packets ?? 0),
+						tx_retries: +(si.tx_retries ?? 0),
+						tx_failed: +(si.tx_failed ?? 0),
+						beacon_loss: +(si.beacon_loss ?? 0),
+						rx_drop_misc: +(si.rx_drop_misc ?? 0),
+						signal_dbm: sig,
+						signal_avg_dbm: sigAvg,
+						beacon_signal_avg_dbm: si.beacon_signal_avg != null ? +si.beacon_signal_avg : null,
+						noise_dbm: noiseDbm,
+						snr_db: snr,
+						tx_bitrate_mbps: txBr.mbps,
+						tx_bitrate_label: txBr.label,
+						rx_bitrate_mbps: rxBr.mbps,
+						rx_bitrate_label: rxBr.label,
+						expected_throughput_mbps: expThr,
+						connected_time: +(si.connected_time ?? 0),
+						inactive_time_ms: +(si.inactive_time ?? 0),
+						rx_duration_us: +(si.rx_duration ?? 0),
+						tx_duration_us: +(si.tx_duration ?? 0)
+					});
+				}
+				return out;
+			}
+		} catch (e) {}
+	}
+	return readStationsFallback(ifname, noiseDbm);
+}
+
+function readRfStats() {
+	let uptimeSec = readUptimeSec();
+	let ts = time();
+	let apsta = readApStaState();
+	let ifaces = apsta?.interfaces ?? {};
+
+	let staList = [];
+	let apList = [];
+
+	for (let ifname in sort(keys(ifaces))) {
+		let info = ifaces[ifname];
+		if (!info) continue;
+		let survey = readSurveyCached(ifname, info.freq);
+		let sysfs = readSysfsNetStats(ifname);
+		let stations = readStations(ifname, survey.noise_dbm);
+
+		let base = {
+			ifname,
+			phy: info.phy,
+			type: info.type,
+			ssid: info.ssid ?? '',
+			band: freqToBand(info.freq),
+			channel: info.channel,
+			freq: info.freq,
+			width_mhz: info.width_mhz,
+			txpower_dbm: info.txpower_dbm,
+			carrier: !!info.carrier,
+			noise_dbm: survey.noise_dbm,
+			channel_busy_pct: survey.busy_pct,
+			survey_age_sec: survey.age_sec,
+			sysfs
+		};
+
+		if (info.type == 'managed') {
+			base.station = length(stations) > 0 ? stations[0] : null;
+			push(staList, base);
+		} else if (info.type == 'AP') {
+			base.stations = stations;
+			push(apList, base);
+		}
+	}
+
+	return {
+		ts,
+		uptime_sec: uptimeSec,
+		sta: staList,
+		ap: apList
+	};
 }
 
 function callApStaSync(args) {
@@ -567,7 +942,7 @@ const methods = {
 	telemetry: {
 		call: function() {
 			return {
-				version: '0.2.4',
+				version: '0.2.5',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -578,6 +953,12 @@ const methods = {
 				hw_switch: readSwitchState(),
 				apsta: readApStaState()
 			};
+		}
+	},
+
+	rf_stats: {
+		call: function() {
+			return readRfStats();
 		}
 	},
 

@@ -181,6 +181,204 @@ export function mockUbusCall(object, method, params = {}) {
     if (method === 'apsta_status') {
       return { interfaces: {} };
     }
+    if (method === 'rf_stats') {
+      const uptimeSec = 18420 + tick * 2.5;
+      const staRx = state.rxCounter + tick * 425000;
+      const staTx = state.txCounter + tick * 112000;
+      const staPkts = 312000 + tick * 260;
+      const staRetries = 28400 + tick * 42;
+      const staFailed = 412 + (tick % 4 === 0 ? 1 : 0);
+      const pixelTx = 74200000 + tick * 340000;
+      const pixelRx = 14800000 + tick * 82000;
+      const ipadTx = 22100000 + tick * 64000;
+      const ipadRx = 3100000 + tick * 11000;
+      const iotTx = 1840000 + tick * 28000;
+      const iotRx = 620000 + tick * 14000;
+      return {
+        ts: Math.floor(Date.now() / 1000),
+        uptime_sec: uptimeSec,
+        sta: [
+          {
+            ifname: 'phy1-sta0',
+            phy: 'phy1',
+            type: 'managed',
+            ssid: 'GrandHotel_Guest',
+            band: '5 GHz',
+            channel: 36,
+            freq: 5180,
+            width_mhz: 80,
+            txpower_dbm: 20,
+            carrier: true,
+            noise_dbm: -91,
+            channel_busy_pct: 48.2,
+            survey_age_sec: tick % 30,
+            sysfs: {
+              rx_bytes: staRx,
+              tx_bytes: staTx,
+              rx_packets: 428000 + tick * 310,
+              tx_packets: staPkts,
+              rx_dropped: 0,
+              tx_dropped: 0,
+              rx_errors: 0,
+              tx_errors: 0
+            },
+            station: {
+              mac: 'AA:BB:CC:11:22:33',
+              rx_bytes: staRx,
+              tx_bytes: staTx,
+              rx_packets: 428000 + tick * 310,
+              tx_packets: staPkts,
+              tx_retries: staRetries,
+              tx_failed: staFailed,
+              beacon_loss: 0,
+              rx_drop_misc: 3,
+              signal_dbm: -57,
+              signal_avg_dbm: -58,
+              beacon_signal_avg_dbm: -58,
+              noise_dbm: -91,
+              snr_db: 33,
+              tx_bitrate_mbps: 866.7,
+              tx_bitrate_label: 'VHT-MCS 9 2x 80MHz SGI',
+              rx_bitrate_mbps: 780.0,
+              rx_bitrate_label: 'VHT-MCS 8 2x 80MHz',
+              expected_throughput_mbps: 412.5,
+              connected_time: 4120 + Math.floor(tick * 2.5),
+              inactive_time_ms: 120,
+              rx_duration_us: 31200000,
+              tx_duration_us: 11800000
+            }
+          }
+        ],
+        ap: [
+          {
+            ifname: 'phy1-ap0',
+            phy: 'phy1',
+            type: 'AP',
+            ssid: 'Pocket-AP-5G',
+            band: '5 GHz',
+            channel: 36,
+            freq: 5180,
+            width_mhz: 80,
+            txpower_dbm: 20,
+            carrier: true,
+            noise_dbm: -92,
+            channel_busy_pct: 18.4,
+            survey_age_sec: tick % 30,
+            sysfs: {
+              rx_bytes: pixelRx + ipadRx,
+              tx_bytes: pixelTx + ipadTx,
+              rx_packets: 98000 + tick * 120,
+              tx_packets: 184000 + tick * 290,
+              rx_dropped: 0,
+              tx_dropped: 0,
+              rx_errors: 0,
+              tx_errors: 0
+            },
+            stations: [
+              {
+                mac: '3C:28:6D:44:AA:10',
+                rx_bytes: pixelRx,
+                tx_bytes: pixelTx,
+                rx_packets: 62000 + tick * 90,
+                tx_packets: 141000 + tick * 220,
+                tx_retries: 4210 + tick * 12,
+                tx_failed: 14,
+                beacon_loss: 0,
+                rx_drop_misc: 0,
+                signal_dbm: -49,
+                signal_avg_dbm: -49,
+                noise_dbm: -92,
+                snr_db: 43,
+                tx_bitrate_mbps: 1201.0,
+                tx_bitrate_label: 'HE-MCS 11 2x 80MHz',
+                rx_bitrate_mbps: 860.4,
+                rx_bitrate_label: 'HE-MCS 9 2x 80MHz',
+                expected_throughput_mbps: 642.0,
+                connected_time: 3840 + Math.floor(tick * 2.5),
+                inactive_time_ms: 80,
+                rx_duration_us: 9400000,
+                tx_duration_us: 21400000
+              },
+              {
+                mac: 'F0:18:98:11:BC:22',
+                rx_bytes: ipadRx,
+                tx_bytes: ipadTx,
+                rx_packets: 18400 + tick * 20,
+                tx_packets: 34200 + tick * 45,
+                tx_retries: 1850 + tick * 4,
+                tx_failed: 6,
+                beacon_loss: 0,
+                rx_drop_misc: 0,
+                signal_dbm: -61,
+                signal_avg_dbm: -62,
+                noise_dbm: -92,
+                snr_db: 30,
+                tx_bitrate_mbps: 433.3,
+                tx_bitrate_label: 'VHT-MCS 9 1x 80MHz SGI',
+                rx_bitrate_mbps: 390.0,
+                rx_bitrate_label: 'VHT-MCS 8 1x 80MHz',
+                expected_throughput_mbps: 238.4,
+                connected_time: 2150 + Math.floor(tick * 2.5),
+                inactive_time_ms: 8420,
+                rx_duration_us: 2100000,
+                tx_duration_us: 4800000
+              }
+            ]
+          },
+          {
+            ifname: 'phy0-ap0',
+            phy: 'phy0',
+            type: 'AP',
+            ssid: 'Pocket-AP-2.4G',
+            band: '2.4 GHz',
+            channel: 6,
+            freq: 2437,
+            width_mhz: 20,
+            txpower_dbm: 20,
+            carrier: true,
+            noise_dbm: -88,
+            channel_busy_pct: 61.5,
+            survey_age_sec: tick % 30,
+            sysfs: {
+              rx_bytes: iotRx,
+              tx_bytes: iotTx,
+              rx_packets: 12100 + tick * 24,
+              tx_packets: 15800 + tick * 32,
+              rx_dropped: 0,
+              tx_dropped: 3,
+              rx_errors: 0,
+              tx_errors: 0
+            },
+            stations: [
+              {
+                mac: 'DC:A6:32:77:11:90',
+                rx_bytes: iotRx,
+                tx_bytes: iotTx,
+                rx_packets: 12100 + tick * 24,
+                tx_packets: 15800 + tick * 32,
+                tx_retries: 4920 + tick * 15,
+                tx_failed: 82,
+                beacon_loss: 0,
+                rx_drop_misc: 0,
+                signal_dbm: -74,
+                signal_avg_dbm: -75,
+                noise_dbm: -88,
+                snr_db: 13,
+                tx_bitrate_mbps: 13.0,
+                tx_bitrate_label: 'HT-MCS 1 20MHz',
+                rx_bitrate_mbps: 19.5,
+                rx_bitrate_label: 'HT-MCS 2 20MHz',
+                expected_throughput_mbps: 7.4,
+                connected_time: 920 + Math.floor(tick * 2.5),
+                inactive_time_ms: 340,
+                rx_duration_us: 14200000,
+                tx_duration_us: 19500000
+              }
+            ]
+          }
+        ]
+      };
+    }
     if (method === 'apsta_sync') {
       if (state.wireless.radio1) {
         state.wireless.radio1.channel = '36';
