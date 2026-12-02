@@ -957,6 +957,582 @@ function readRfStats() {
 	};
 }
 
+// ---- Passive Top Destinations & App Bandwidth Tracking (conntrack + DNS) ----
+
+let destFlows = {};       // flowKey -> { up, down }
+let destTotals = {};      // dstIp -> { ip, down_bytes, up_bytes, clients, ports, active_flows, first_seen, last_seen, down_bps, up_bps }
+let destLastUptime = 0;
+let ptrCache = {};        // ip -> { dns: string, at: epochSec }
+let dnsmasqIpCache = {};  // ip -> { dns: string, at: epochSec }
+let dnsmasqLogLastRead = 0;
+
+function ipv4ToU32(ip) {
+	let m = match(ip, /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/);
+	if (!m) return null;
+	let a = +m[1], b = +m[2], c = +m[3], d = +m[4];
+	if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+	return (a * 16777216) + (b * 65536) + (c * 256) + d;
+}
+
+function inCidr(ipU32, netU32, prefix) {
+	if (ipU32 == null) return false;
+	if (prefix <= 0) return true;
+	let shift = 32 - prefix;
+	return (ipU32 >> shift) == (netU32 >> shift);
+}
+
+function isIgnoredDestIp(ip) {
+	if (!ip || ip == '0.0.0.0' || ip == '::' || ip == '::1' || ip == '255.255.255.255') return true;
+	if (substr(ip, 0, 4) == '127.') return true;
+	if (match(ip, /\.255$/)) return true;
+	let u = ipv4ToU32(ip);
+	if (u != null) {
+		let first = (u >> 24) & 255;
+		if (first == 0 || first == 127 || first >= 224) return true; // loopback, multicast, broadcast
+	} else {
+		let low = lc(ip);
+		if (substr(low, 0, 2) == 'ff') return true; // IPv6 multicast
+	}
+	return false;
+}
+
+function isPrivateIp(ip) {
+	let u = ipv4ToU32(ip);
+	if (u != null) {
+		let a = (u >> 24) & 255;
+		let b = (u >> 16) & 255;
+		if (a == 10) return true;
+		if (a == 192 && b == 168) return true;
+		if (a == 172 && b >= 16 && b <= 31) return true;
+		if (a == 169 && b == 254) return true;
+		if (a == 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+		return false;
+	}
+	let low = lc(ip);
+	return substr(low, 0, 4) == 'fe80' || substr(low, 0, 2) == 'fc' || substr(low, 0, 2) == 'fd';
+}
+
+const DOMAIN_APP_RULES = [
+	[ /(googlevideo|youtube|ytimg|youtu\.be|ggpht|rr[0-9]+---sn-|sn-[a-z0-9-]+\.gvt1\.com)/, 'YouTube', 'Streaming' ],
+	[ /(netflix|nflxvideo|nflxso|nflximg)/, 'Netflix', 'Streaming' ],
+	[ /(spotify|scdn\.co)/, 'Spotify', 'Streaming' ],
+	[ /(twitch\.tv|ttvnw\.net)/, 'Twitch', 'Streaming' ],
+	[ /(plex\.direct|plex\.tv)/, 'Plex', 'Streaming' ],
+	[ /(hulu|disneyplus|bamgrid|max\.com|primevideo|aiv-cdn|hbomax|peacocktv)/, 'Video Streaming', 'Streaming' ],
+	[ /(mask\.icloud|mask-h2\.icloud)/, 'Apple Private Relay', 'VPN / Privacy' ],
+	[ /(push\.apple|push-apple|courier\.push)/, 'Apple Push (APNs)', 'Push / Msg' ],
+	[ /(mesu\.apple|gdmf\.apple|swcdn\.apple|updates\.cdn-apple)/, 'Apple OS Update', 'OS Update' ],
+	[ /(itunes\.|apps\.apple|mzstatic\.com)/, 'Apple App Store / Media', 'App Store' ],
+	[ /(icloud\.com|icloud-content\.com)/, 'Apple iCloud', 'Cloud / OS' ],
+	[ /(apple\.com|aaplimg\.com|cdn-apple\.com|apple-dns)/, 'Apple Services', 'Cloud / OS' ],
+	[ /(gemini\.google|generativelanguage\.googleapis|aistudio\.google)/, 'Google Gemini / AI', 'AI' ],
+	[ /(mail\.google|gmail\.com)/, 'Gmail', 'Email' ],
+	[ /(drive\.google|docs\.google|sheets\.google|slides\.google)/, 'Google Drive / Docs', 'Cloud' ],
+	[ /(meet\.google)/, 'Google Meet', 'Video Call' ],
+	[ /(maps\.google|mt[0-9]\.google\.com)/, 'Google Maps', 'Maps' ],
+	[ /(photos\.google|lh[0-9]\.googleusercontent)/, 'Google Photos', 'Cloud' ],
+	[ /(play\.google|gvt1\.com|gvt2\.com)/, 'Google Play / Updates', 'App Store' ],
+	[ /(doubleclick|googlesyndication|googleadservices|adservice\.google|google-analytics|googletagmanager)/, 'Google Ads / Analytics', 'Telemetry' ],
+	[ /(mtalk\.google|clients[0-9]\.google|safebrowsing|optimizationguide|firebase)/, 'Google Services / Push', 'Cloud / OS' ],
+	[ /(bc\.googleusercontent\.com|appspot\.com|cloud\.google)/, 'Google Cloud', 'Cloud' ],
+	[ /(googleusercontent\.com)/, 'Google Content', 'Cloud' ],
+	[ /(dns\.google)/, 'Google DNS', 'DNS' ],
+	[ /(google\.com|1e100\.net|googleapis\.com|gstatic\.com)/, 'Google', 'Web / Cloud' ],
+	[ /(teams\.microsoft|skype\.com)/, 'Microsoft Teams', 'Video Call' ],
+	[ /(windowsupdate|update\.microsoft|delivery\.mp\.microsoft)/, 'Windows Update', 'OS Update' ],
+	[ /(outlook\.|office\.com|office365|graph\.microsoft)/, 'Microsoft 365', 'Productivity' ],
+	[ /(onedrive|sharepoint)/, 'OneDrive / SharePoint', 'Cloud' ],
+	[ /(copilot\.microsoft|bing\.com)/, 'Bing / Copilot', 'Web / AI' ],
+	[ /(microsoft\.com|msedge\.net|live\.com|azure|msecnd|msn\.com)/, 'Microsoft', 'Cloud / OS' ],
+	[ /(vscode-cdn|vscode\.dev|visualstudio\.com)/, 'VS Code', 'Developer' ],
+	[ /(github\.com|githubusercontent|github\.io|githubassets)/, 'GitHub', 'Developer' ],
+	[ /(openai\.com|chatgpt\.com|oaiusercontent)/, 'OpenAI / ChatGPT', 'AI' ],
+	[ /(anthropic\.com|claude\.ai)/, 'Anthropic / Claude', 'AI' ],
+	[ /(whatsapp\.net|whatsapp\.com)/, 'WhatsApp', 'Messaging' ],
+	[ /(fbcdn\.net|facebook\.com|instagram\.com|cdninstagram|meta\.com|messenger\.com)/, 'Meta / Social', 'Social' ],
+	[ /(tiktokcdn|tiktokv|tiktok\.com|byteoversea|ibytedtos)/, 'TikTok', 'Social' ],
+	[ /(reddit\.com|redd\.it|redditmedia|redditstatic)/, 'Reddit', 'Social' ],
+	[ /(twitter\.com|twimg\.com|x\.com)/, 'X / Twitter', 'Social' ],
+	[ /(discord\.gg|discord\.com|discordapp)/, 'Discord', 'Messaging' ],
+	[ /(slack\.com|slack-edge)/, 'Slack', 'Messaging' ],
+	[ /(zoom\.us|zoom\.com|zoomgov)/, 'Zoom', 'Video Call' ],
+	[ /(one\.one\.one\.one|cloudflare-dns)/, 'Cloudflare DNS', 'DNS' ],
+	[ /(cloudflare\.com|cloudflare\.net|cloudflareinsights|workers\.dev|pages\.dev)/, 'Cloudflare', 'CDN' ],
+	[ /(cloudfront\.net|amazonaws\.com|awsstatic|awsglobalaccelerator|amazon\.com)/, 'Amazon / AWS', 'Cloud' ],
+	[ /(fastly\.net|fastlylb)/, 'Fastly CDN', 'CDN' ],
+	[ /(akamai|akamaiedge|akamaitechnologies|edgekey\.net|edgesuite)/, 'Akamai CDN', 'CDN' ],
+	[ /(steamstatic|steampowered|steamcontent|valvesoftware)/, 'Steam', 'Gaming' ],
+	[ /(dropbox\.com|dropboxusercontent)/, 'Dropbox', 'Cloud' ],
+	[ /(tailscale\.com|tailscale\.io)/, 'Tailscale', 'VPN' ],
+	[ /(nextcloud)/, 'Nextcloud', 'Cloud' ],
+	[ /(quad9\.net)/, 'Quad9 DNS', 'DNS' ],
+	[ /(ntp\.org|time\.apple|time\.google|time\.cloudflare)/, 'NTP Time', 'System' ]
+];
+
+const CIDR_APP_RULES = [
+	[ ipv4ToU32('8.8.8.8'), 32, 'Google DNS', 'DNS' ],
+	[ ipv4ToU32('8.8.4.4'), 32, 'Google DNS', 'DNS' ],
+	[ ipv4ToU32('1.1.1.1'), 32, 'Cloudflare DNS', 'DNS' ],
+	[ ipv4ToU32('1.0.0.1'), 32, 'Cloudflare DNS', 'DNS' ],
+	[ ipv4ToU32('9.9.9.9'), 32, 'Quad9 DNS', 'DNS' ],
+	[ ipv4ToU32('149.112.112.112'), 32, 'Quad9 DNS', 'DNS' ],
+	[ ipv4ToU32('17.0.0.0'), 8, 'Apple / iCloud', 'Cloud / OS' ],
+	[ ipv4ToU32('142.250.0.0'), 15, 'Google', 'Web / Cloud' ],
+	[ ipv4ToU32('172.217.0.0'), 16, 'Google', 'Web / Cloud' ],
+	[ ipv4ToU32('172.253.0.0'), 16, 'Google', 'Web / Cloud' ],
+	[ ipv4ToU32('216.58.192.0'), 19, 'Google', 'Web / Cloud' ],
+	[ ipv4ToU32('74.125.0.0'), 16, 'Google', 'Web / Cloud' ],
+	[ ipv4ToU32('34.0.0.0'), 9, 'Google Cloud', 'Cloud' ],
+	[ ipv4ToU32('35.184.0.0'), 13, 'Google Cloud', 'Cloud' ],
+	[ ipv4ToU32('13.64.0.0'), 11, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('20.0.0.0'), 11, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('40.64.0.0'), 10, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('52.96.0.0'), 12, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('150.171.0.0'), 16, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('204.79.197.0'), 24, 'Microsoft', 'Cloud / OS' ],
+	[ ipv4ToU32('104.16.0.0'), 12, 'Cloudflare', 'CDN' ],
+	[ ipv4ToU32('172.64.0.0'), 13, 'Cloudflare', 'CDN' ],
+	[ ipv4ToU32('162.158.0.0'), 15, 'Cloudflare', 'CDN' ],
+	[ ipv4ToU32('140.82.112.0'), 20, 'GitHub', 'Developer' ],
+	[ ipv4ToU32('185.199.108.0'), 22, 'GitHub', 'Developer' ],
+	[ ipv4ToU32('157.240.0.0'), 16, 'Meta / WhatsApp', 'Social' ],
+	[ ipv4ToU32('31.13.64.0'), 18, 'Meta / WhatsApp', 'Social' ],
+	[ ipv4ToU32('151.101.0.0'), 16, 'Fastly CDN', 'CDN' ],
+	[ ipv4ToU32('198.38.96.0'), 19, 'Netflix', 'Streaming' ],
+	[ ipv4ToU32('198.45.48.0'), 20, 'Netflix', 'Streaming' ],
+	[ ipv4ToU32('45.57.0.0'), 17, 'Netflix', 'Streaming' ],
+	[ ipv4ToU32('23.0.0.0'), 12, 'Akamai CDN', 'CDN' ],
+	[ ipv4ToU32('104.64.0.0'), 10, 'Akamai CDN', 'CDN' ],
+	[ ipv4ToU32('184.24.0.0'), 13, 'Akamai CDN', 'CDN' ],
+	[ ipv4ToU32('13.32.0.0'), 15, 'Amazon CloudFront', 'CDN' ],
+	[ ipv4ToU32('13.224.0.0'), 14, 'Amazon CloudFront', 'CDN' ],
+	[ ipv4ToU32('52.0.0.0'), 11, 'Amazon / AWS', 'Cloud' ],
+	[ ipv4ToU32('54.0.0.0'), 8, 'Amazon / AWS', 'Cloud' ],
+	[ ipv4ToU32('3.0.0.0'), 9, 'Amazon / AWS', 'Cloud' ],
+	[ ipv4ToU32('18.0.0.0'), 8, 'Amazon / AWS', 'Cloud' ]
+];
+
+function prettifyDomainToApp(domain) {
+	let parts = split(lc(domain), '.');
+	if (length(parts) < 2) return domain;
+	// Drop generic CDN / host prefixes to get registrable brand name
+	let sld = parts[length(parts) - 2];
+	let tld = parts[length(parts) - 1];
+	if ((sld == 'co' || sld == 'com' || sld == 'org' || sld == 'net') && length(parts) >= 3) {
+		sld = parts[length(parts) - 3];
+	}
+	return `${sld}.${tld}`;
+}
+
+function classifyDestination(ip, dnsName, portList, downBytes, upBytes) {
+	let d = lc(dnsName ?? '');
+	let hasPort = (p) => {
+		for (let item in portList) {
+			if (substr(item, 0, length(p) + 1) == `${p}/`) return true;
+		}
+		return false;
+	};
+	let hasExactPort = (pf) => {
+		for (let item in portList) {
+			if (item == pf) return true;
+		}
+		return false;
+	};
+	let hasPortRange = (lo, hi) => {
+		for (let item in portList) {
+			let m = match(item, /^([0-9]+)\//);
+			if (m) {
+				let n = +m[1];
+				if (n >= lo && n <= hi) return true;
+			}
+		}
+		return false;
+	};
+
+	// Explicit app port ranges (takes precedence over residential ISP PTR names)
+	if (hasPortRange(32400, 32409)) {
+		return { app: 'Plex', category: 'Streaming' };
+	}
+
+	let isHeavyQuicStream = hasExactPort('443/udp') && (downBytes >= 2000000) && (downBytes > (upBytes * 6));
+
+	if (length(d)) {
+		for (let rule in DOMAIN_APP_RULES) {
+			if (match(d, rule[0])) {
+				let app = rule[1];
+				let cat = rule[2];
+				// Refine generic Google 1e100.net PTR when it's clearly a heavy YouTube/Google Video QUIC stream
+				if (app == 'Google' && match(d, /1e100\.net/) && isHeavyQuicStream) {
+					return { app: 'YouTube / Google Video', category: 'Streaming' };
+				}
+				return { app, category: cat };
+			}
+		}
+	}
+
+	let u = ipv4ToU32(ip);
+	if (u != null) {
+		for (let r in CIDR_APP_RULES) {
+			if (inCidr(u, r[0], r[1])) {
+				let app = r[2];
+				let cat = r[3];
+				if (app == 'Apple / iCloud' && hasPort('5223')) {
+					app = 'Apple Push (APNs)';
+					cat = 'Push / Msg';
+				} else if (app == 'Google' && hasPort('5228')) {
+					app = 'Google Services / Push';
+					cat = 'Push / Msg';
+				} else if (app == 'Google' && isHeavyQuicStream) {
+					app = 'YouTube / Google Video';
+					cat = 'Streaming';
+				}
+				return { app, category: cat };
+			}
+		}
+	}
+
+	if (isPrivateIp(ip)) return { app: 'Local / Private', category: 'Local' };
+	if (hasPort('53') || hasPort('853')) return { app: length(d) ? prettifyDomainToApp(d) : 'DNS', category: 'DNS' };
+	if (hasPort('123')) return { app: 'NTP Time', category: 'System' };
+	if (hasPort('51820') || hasPort('41641') || hasPort('1194')) return { app: 'VPN Tunnel', category: 'VPN' };
+	if (hasPort('22')) return { app: length(d) ? prettifyDomainToApp(d) : 'SSH', category: 'Remote' };
+
+	if (length(d)) {
+		return { app: prettifyDomainToApp(d), category: 'Web' };
+	}
+	if (hasPort('443')) return { app: 'HTTPS / QUIC', category: 'Web' };
+	if (hasPort('80')) return { app: 'HTTP Web', category: 'Web' };
+	return { app: ip, category: 'Other' };
+}
+
+function isDnsLogEnabled() {
+	let confs = glob('/var/etc/dnsmasq.conf.*') ?? [];
+	for (let p in confs) {
+		let raw = readfile(p);
+		if (raw && match(raw, /(^|\n)log-queries/)) return true;
+	}
+	return false;
+}
+
+function isIpLiteral(s) {
+	if (match(s, /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/)) return true;
+	if (index(s, ':') >= 0) return true;
+	return false;
+}
+
+function refreshDnsmasqIpCache() {
+	let now = time();
+	if ((now - dnsmasqLogLastRead) < 3) return;
+	dnsmasqLogLastRead = now;
+
+	let fd = popen('logread -e dnsmasq -l 800 2>/dev/null');
+	if (!fd) return;
+	let raw = fd.read('all') ?? '';
+	fd.close();
+
+	// Track dnsmasq transaction IDs so CNAME chains resolve back to the original queried domain!
+	let txQuery = {};
+
+	for (let line in split(raw, '\n')) {
+		if (!length(line)) continue;
+
+		// 1. Capture original forward query per transaction ID (log-queries=extra)
+		let mq = match(line, /dnsmasq\[[0-9]+\]:[ \t]+([0-9]+)[ \t]+[^ \t]+[ \t]+query\[(A|AAAA|HTTPS)\][ \t]+([A-Za-z0-9._-]+)/);
+		if (mq) {
+			let txId = mq[1];
+			let qDom = lc(mq[3]);
+			if (length(qDom) && index(qDom, '.') >= 0 && !isIpLiteral(qDom) && index(qDom, 'in-addr.arpa') < 0 && index(qDom, 'ip6.arpa') < 0) {
+				txQuery[txId] = qDom;
+			}
+			continue;
+		}
+
+		// 2. Capture reply / cached IP (with txId when log-queries=extra, or plain fallback)
+		let mr = match(line, /dnsmasq\[[0-9]+\]:[ \t]+([0-9]+)[ \t]+[^ \t]+[ \t]+(reply|cached)[ \t]+([A-Za-z0-9._-]+)[ \t]+is[ \t]+([0-9a-fA-F.:]+)[ \t]*$/);
+		let dom = null;
+		let ip = null;
+		if (mr) {
+			let txId = mr[1];
+			let repDom = lc(mr[3]);
+			ip = mr[4];
+			if (isIpLiteral(repDom) || index(repDom, 'in-addr.arpa') >= 0 || index(repDom, 'ip6.arpa') >= 0) continue;
+			dom = txQuery[txId] ?? repDom;
+		} else {
+			let mf = match(line, /(reply|cached)[ \t]+([A-Za-z0-9._-]+)[ \t]+is[ \t]+([0-9a-fA-F.:]+)[ \t]*$/);
+			if (!mf) continue;
+			let repDom = lc(mf[2]);
+			ip = mf[3];
+			if (isIpLiteral(repDom) || index(repDom, 'in-addr.arpa') >= 0 || index(repDom, 'ip6.arpa') >= 0) continue;
+			dom = repDom;
+		}
+
+		if (!dom || !ip || index(dom, '.') < 0) continue;
+		if (ip == '0.0.0.0' || ip == '::' || ip == '127.0.0.1') continue;
+		if (isIpLiteral(ip)) {
+			dnsmasqIpCache[ip] = { dns: dom, at: now };
+		}
+	}
+
+	// Expire entries older than 60 minutes (keeps active streams labeled even after logd rotates)
+	for (let k in keys(dnsmasqIpCache)) {
+		if ((now - dnsmasqIpCache[k].at) > 3600) delete dnsmasqIpCache[k];
+	}
+}
+
+function resolvePtrCached(ip, allowLookup) {
+	let now = time();
+	let cached = ptrCache[ip];
+	if (cached) {
+		let ttl = length(cached.dns) ? 900 : 300;
+		if ((now - cached.at) < ttl) return { dns: cached.dns, queried: false };
+	}
+	if (!allowLookup) return { dns: '', queried: false };
+
+	let nsBin = access('/usr/bin/nslookup') ? '/usr/bin/nslookup' : (access('/bin/nslookup') ? '/bin/nslookup' : null);
+	if (!nsBin || !validHost(ip)) return { dns: '', queried: false };
+
+	let fd = popen(`${nsBin} ${shellquote(ip)} 2>/dev/null`);
+	let raw = fd ? (fd.read('all') ?? '') : '';
+	if (fd) fd.close();
+
+	let found = '';
+	for (let line in split(raw, '\n')) {
+		let m = match(line, /name[ \t]*=[ \t]*([^ \t\r\n]+)/);
+		if (m) {
+			found = replace(lc(trim(m[1])), /\.$/, '');
+			break;
+		}
+	}
+
+	ptrCache[ip] = { dns: found, at: now };
+	return { dns: found, queried: true };
+}
+
+function readDestinations(args) {
+	let now = time();
+	let uptimeSec = readUptimeSec();
+	let dt = (destLastUptime > 0 && uptimeSec > destLastUptime) ? (uptimeSec - destLastUptime) : 0;
+	destLastUptime = uptimeSec;
+
+	let includeLocal = !!args?.include_local;
+	let limit = +(args?.limit ?? 10);
+	if (limit < 5) limit = 5;
+	if (limit > 100) limit = 100;
+
+	let acctFlag = readTrim('/proc/sys/net/netfilter/nf_conntrack_acct') == '1';
+	let raw = readfile('/proc/net/nf_conntrack');
+	let totalFlows = 0;
+
+	// Reset active_flows and per-tick deltas before scanning current table
+	for (let ip in keys(destTotals)) {
+		destTotals[ip].active_flows = 0;
+		destTotals[ip].tick_down = 0;
+		destTotals[ip].tick_up = 0;
+	}
+
+	let seenFlows = {};
+	if (raw) {
+		for (let line in split(raw, '\n')) {
+			if (!length(line)) continue;
+			totalFlows++;
+			let cols = split(trim(line), /\s+/);
+			if (length(cols) < 10) continue;
+			let proto = cols[2];
+			let origSrc = null, origDst = null, origSport = '', origDport = '';
+			let origBytes = null, repBytes = null;
+
+			for (let i = 4; i < length(cols); i++) {
+				let tok = cols[i];
+				if (substr(tok, 0, 4) == 'src=' && origSrc == null) origSrc = substr(tok, 4);
+				else if (substr(tok, 0, 4) == 'dst=' && origDst == null) origDst = substr(tok, 4);
+				else if (substr(tok, 0, 6) == 'sport=' && !length(origSport)) origSport = substr(tok, 6);
+				else if (substr(tok, 0, 6) == 'dport=' && !length(origDport)) origDport = substr(tok, 6);
+				else if (substr(tok, 0, 6) == 'bytes=') {
+					let b = +substr(tok, 6) || 0;
+					if (origBytes == null) origBytes = b;
+					else if (repBytes == null) repBytes = b;
+				}
+			}
+
+			if (!origDst || isIgnoredDestIp(origDst)) continue;
+			let upNow = origBytes ?? 0;
+			let downNow = repBytes ?? 0;
+
+			let fKey = `${proto}|${origSrc ?? ''}|${origSport}|${origDst}|${origDport}`;
+			seenFlows[fKey] = true;
+			let prev = destFlows[fKey];
+			let dUp = prev ? (upNow >= prev.up ? upNow - prev.up : upNow) : upNow;
+			let dDown = prev ? (downNow >= prev.down ? downNow - prev.down : downNow) : downNow;
+			destFlows[fKey] = { up: upNow, down: downNow };
+
+			let entry = destTotals[origDst];
+			if (!entry) {
+				entry = {
+					ip: origDst,
+					is_private: isPrivateIp(origDst),
+					down_bytes: 0,
+					up_bytes: 0,
+					active_flows: 0,
+					clients: {},
+					ports: {},
+					first_seen: now,
+					last_seen: now,
+					tick_down: 0,
+					tick_up: 0,
+					down_bps: 0,
+					up_bps: 0
+				};
+				destTotals[origDst] = entry;
+			}
+			entry.down_bytes += dDown;
+			entry.up_bytes += dUp;
+			entry.tick_down += dDown;
+			entry.tick_up += dUp;
+			entry.active_flows += 1;
+			entry.last_seen = now;
+			if (origSrc && !isIgnoredDestIp(origSrc)) entry.clients[origSrc] = true;
+			if (length(origDport)) entry.ports[`${origDport}/${proto}`] = true;
+		}
+	}
+
+	// Prune closed flows from flow map (totals remain accumulated in destTotals)
+	for (let fk in keys(destFlows)) {
+		if (!seenFlows[fk]) delete destFlows[fk];
+	}
+
+	// Compute live bps & prune destTotals if too large
+	let allKeys = keys(destTotals);
+	if (length(allKeys) > 300) {
+		allKeys = sort(allKeys, (a, b) => (destTotals[b].down_bytes + destTotals[b].up_bytes) - (destTotals[a].down_bytes + destTotals[a].up_bytes));
+		for (let i = 250; i < length(allKeys); i++) {
+			delete destTotals[allKeys[i]];
+		}
+	}
+
+	let dnsLogOn = isDnsLogEnabled();
+	if (dnsLogOn) refreshDnsmasqIpCache();
+
+	let filtered = [];
+	let grandDown = 0;
+	let grandUp = 0;
+	for (let ip in keys(destTotals)) {
+		let e = destTotals[ip];
+		if (!includeLocal && e.is_private) continue;
+		if (dt >= 0.25) {
+			e.down_bps = e.tick_down / dt;
+			e.up_bps = e.tick_up / dt;
+		}
+		let tot = e.down_bytes + e.up_bytes;
+		if (tot <= 0 && e.active_flows == 0) continue;
+		grandDown += e.down_bytes;
+		grandUp += e.up_bytes;
+		push(filtered, e);
+	}
+
+	filtered = sort(filtered, (a, b) => (b.down_bytes + b.up_bytes) - (a.down_bytes + a.up_bytes));
+
+	// Return enough top raw IPs so frontend can accurately group by App/DNS and slice Top X
+	let outCap = limit < 50 ? 50 : limit;
+	let ptrLookupsRemaining = 4; // Keep every ubus call snappy (<80ms worst-case)
+	let out = [];
+
+	for (let i = 0; i < length(filtered) && i < outCap; i++) {
+		let e = filtered[i];
+		let dnsName = '';
+		let dnsSource = 'none';
+
+		let dm = dnsmasqIpCache[e.ip];
+		if (dm && length(dm.dns)) {
+			dnsName = dm.dns;
+			dnsSource = 'dnsmasq';
+		} else if (!e.is_private) {
+			let ptr = resolvePtrCached(e.ip, ptrLookupsRemaining > 0);
+			if (ptr.queried) ptrLookupsRemaining--;
+			if (length(ptr.dns)) {
+				dnsName = ptr.dns;
+				dnsSource = 'ptr';
+			}
+		}
+
+		let portList = slice(keys(e.ports), 0, 4);
+		let clientList = slice(keys(e.clients), 0, 6);
+		let cls = classifyDestination(e.ip, dnsName, portList, e.down_bytes, e.up_bytes);
+
+		push(out, {
+			ip: e.ip,
+			is_private: !!e.is_private,
+			dns: dnsName,
+			dns_source: dnsSource,
+			app: cls.app,
+			category: cls.category,
+			down_bytes: e.down_bytes,
+			up_bytes: e.up_bytes,
+			total_bytes: e.down_bytes + e.up_bytes,
+			down_bps: +(sprintf('%.1f', e.down_bps)),
+			up_bps: +(sprintf('%.1f', e.up_bps)),
+			active_flows: e.active_flows,
+			clients: clientList,
+			ports: portList,
+			last_seen: e.last_seen
+		});
+	}
+
+	return {
+		ts: now,
+		uptime_sec: uptimeSec,
+		conntrack_acct: acctFlag,
+		dns_log_enabled: dnsLogOn,
+		total_flows: totalFlows,
+		tracked_ips: length(filtered),
+		total_down_bytes: grandDown,
+		total_up_bytes: grandUp,
+		destinations: out
+	};
+}
+
+function resetDestinations() {
+	destTotals = {};
+	destLastUptime = readUptimeSec();
+	// Re-baseline active flows so only traffic AFTER reset accumulates
+	destFlows = {};
+	let raw = readfile('/proc/net/nf_conntrack');
+	if (raw) {
+		for (let line in split(raw, '\n')) {
+			if (!length(line)) continue;
+			let cols = split(trim(line), /\s+/);
+			if (length(cols) < 10) continue;
+			let proto = cols[2];
+			let origSrc = null, origDst = null, origSport = '', origDport = '';
+			let origBytes = null, repBytes = null;
+			for (let i = 4; i < length(cols); i++) {
+				let tok = cols[i];
+				if (substr(tok, 0, 4) == 'src=' && origSrc == null) origSrc = substr(tok, 4);
+				else if (substr(tok, 0, 4) == 'dst=' && origDst == null) origDst = substr(tok, 4);
+				else if (substr(tok, 0, 6) == 'sport=' && !length(origSport)) origSport = substr(tok, 6);
+				else if (substr(tok, 0, 6) == 'dport=' && !length(origDport)) origDport = substr(tok, 6);
+				else if (substr(tok, 0, 6) == 'bytes=') {
+					let b = +substr(tok, 6) || 0;
+					if (origBytes == null) origBytes = b;
+					else if (repBytes == null) repBytes = b;
+				}
+			}
+			if (!origDst) continue;
+			let fKey = `${proto}|${origSrc ?? ''}|${origSport}|${origDst}|${origDport}`;
+			destFlows[fKey] = { up: origBytes ?? 0, down: repBytes ?? 0 };
+		}
+	}
+	return { ok: true };
+}
+
+function setDnsLogEnabled(enabled) {
+	let val = enabled ? '1' : '0';
+	let fd = popen(`uci set dhcp.@dnsmasq[0].logqueries=${val} && uci commit dhcp && /etc/init.d/dnsmasq reload 2>&1`);
+	let out = fd ? (fd.read('all') ?? '') : '';
+	let rc = fd ? fd.close() : 1;
+	dnsmasqLogLastRead = 0;
+	return { ok: rc == 0, dns_log_enabled: !!enabled && rc == 0, output: trim(out) };
+}
+
 function callApStaSync(args) {
 	if (!access('/usr/libexec/pocket-ap-apsta'))
 		return { ok: false, error: 'AP+STA sync helper unavailable' };
@@ -981,7 +1557,7 @@ const methods = {
 	telemetry: {
 		call: function() {
 			return {
-				version: '0.2.5',
+				version: '0.2.6',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -998,6 +1574,26 @@ const methods = {
 	rf_stats: {
 		call: function() {
 			return readRfStats();
+		}
+	},
+
+	destinations: {
+		args: { limit: 10, include_local: false },
+		call: function(request) {
+			return readDestinations(request.args ?? {});
+		}
+	},
+
+	destinations_reset: {
+		call: function() {
+			return resetDestinations();
+		}
+	},
+
+	dns_log_set: {
+		args: { enabled: false },
+		call: function(request) {
+			return setDnsLogEnabled(!!request.args?.enabled);
 		}
 	},
 

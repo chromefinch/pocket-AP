@@ -1254,6 +1254,18 @@ export function getRfStats() {
   return ubusCall('pocket-ap', 'rf_stats', {});
 }
 
+export function getDestinations(limit = 10, includeLocal = false) {
+  return ubusCall('pocket-ap', 'destinations', { limit, include_local: !!includeLocal });
+}
+
+export function resetDestinations() {
+  return ubusCall('pocket-ap', 'destinations_reset', {});
+}
+
+export function setDnsLogEnabled(enabled) {
+  return ubusCall('pocket-ap', 'dns_log_set', { enabled: !!enabled });
+}
+
 export async function saveSystemSettings(sectionId, cfg) {
   await uciSet('system', sectionId, {
     hostname: cfg.hostname.trim() || 'OpenWrt',

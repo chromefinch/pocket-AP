@@ -917,7 +917,7 @@ tbody tr:hover { background: var(--surface-alt); }
 }
 .rf-bento-bottom {
   display: grid;
-  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  grid-template-columns: 1fr;
   gap: 12px;
 }
 .rf-metric-card {
@@ -1002,7 +1002,7 @@ tbody tr:hover { background: var(--surface-alt); }
   overflow: visible;
 }
 .rf-featured .rf-spark-svg {
-  height: 112px;
+  height: 152px;
 }
 .rf-spark-legend {
   display: flex;
@@ -1114,6 +1114,92 @@ tbody tr:hover { background: var(--surface-alt); }
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
+}
+
+/* Top Destinations & App Bandwidth Breakdown */
+.dest-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.dest-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dest-search {
+  width: 210px !important;
+  padding: 5px 10px !important;
+  font-size: 0.82rem !important;
+}
+.app-stack-wrap {
+  margin-bottom: 14px;
+  padding: 11px 13px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.app-stack-bar {
+  height: 11px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+  display: flex;
+  gap: 2px;
+  margin-bottom: 9px;
+}
+.app-stack-seg {
+  height: 100%;
+  min-width: 3px;
+  transition: width 0.3s ease;
+}
+.app-stack-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+.app-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.app-swatch-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.app-pill-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+.dns-src-tag {
+  font-size: 0.66rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+.dns-src-tag.exact {
+  background: var(--good-soft);
+  border-color: transparent;
+  color: var(--good);
 }
 
 /* Modal */

@@ -4,13 +4,20 @@
 // with zero-dependency SVG live throughput graphs via luci.getRealtimeStats.
 
 import { esc, icon, fmtBytes, fmtRate, fmtUptime, renderSignalBars } from '../utils/dom.js';
-import { getRealtimeStats, getRfStats } from '../api/openwrt.js';
+import { getRealtimeStats, getRfStats, getDestinations, resetDestinations, setDnsLogEnabled } from '../api/openwrt.js';
+import { pushToast } from '../state/store.js';
 
 let selectedDev = '';
 let clientSort = 'live'; // 'live' | 'total' | 'snr' | 'phy'
+let destLimit = 10;      // Top X destinations (default 10)
+let destMode = 'both';   // 'both' | 'app' | 'ip'
+let destSort = 'total';  // 'total' | 'live'
+let destIncludeLocal = false;
+let destFilter = '';
 let pollHandle = null;
 let latestSnap = null;
 let latestRf = null;
+let latestDest = null;
 
 // Rolling previous samples for passive delta calculations (zero RF probing)
 let prevSample = null; // { uptimeSec, fetchedMs, staSysfs: {}, staStats: {}, apSysfs: {}, clients: {} }
@@ -228,6 +235,153 @@ function renderUnifiChart({
     <div class="rf-spark-wrap">
       <svg class="rf-spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(ariaLabel)}">
         ${defs.length ? `<defs>${defs.join('')}</defs>` : ''}
+        ${layers.join('')}
+      </svg>
+      <div class="rf-spark-legend">
+        <span class="rf-legend-items">${legendHtml}</span>
+        <span>${esc(spanLabel)}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderCombinedContentionBandwidthChart({
+  points = [],
+  rxVals = [],
+  txVals = [],
+  retryVals = [],
+  failedVals = [],
+  hosts = [],
+  bwYMax = 10,
+  retryYMax = 30,
+  fmtBwTick = (v) => `${Math.round(v)}M`,
+  legend = [],
+  spanLabel = 'Live'
+}) {
+  const nRaw = points.length;
+  const H = 152;
+  if (!nRaw) {
+    return `<div class="rf-spark-wrap"><div style="height:${H}px; display:grid; place-items:center; color:var(--text-dim); font-size:0.78rem;">Collecting samples…</div></div>`;
+  }
+
+  const dup = nRaw === 1;
+  const n = dup ? 2 : nRaw;
+  const normArr = (arr) => (dup ? [arr[0], arr[0]] : arr);
+
+  const W = 720;
+  const padL = 44;
+  const padR = 40;
+  const padT = 12;
+  const padB = 12;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const baseY = padT + plotH;
+
+  const xAt = (i) => padL + (i / Math.max(1, n - 1)) * plotW;
+  const yBw = (v) => padT + (1 - Math.min(bwYMax, Math.max(0, Number(v || 0))) / Math.max(0.001, bwYMax)) * plotH;
+  const yRetry = (v) => padT + (1 - Math.min(retryYMax, Math.max(0, Number(v || 0))) / Math.max(1, retryYMax)) * plotH;
+
+  const hostVals = normArr(hosts.length ? hosts : new Array(nRaw).fill(0));
+  const maxHost = Math.max(2, ...hostVals.map((h) => Number(h || 0)));
+  const hostAxisMax = Math.max(4, maxHost + 1);
+  const yHost = (h) => padT + (1 - Math.min(hostAxisMax, Math.max(0, Number(h || 0))) / hostAxisMax) * plotH;
+
+  const rxNorm = normArr(rxVals);
+  const txNorm = normArr(txVals);
+  const retNorm = normArr(retryVals);
+  const failNorm = normArr(failedVals);
+
+  const rxCoords = rxNorm.map((v, i) => ({ x: xAt(i), y: yBw(v) }));
+  const txCoords = txNorm.map((v, i) => ({ x: xAt(i), y: yBw(v) }));
+  const retCoords = retNorm.map((v, i) => ({ x: xAt(i), y: yRetry(v) }));
+  const hostCoords = hostVals.map((h, i) => ({ x: xAt(i), y: yHost(h) }));
+
+  const rxPath = buildSmoothPath(rxCoords);
+  const rxArea = `${rxPath} L${rxCoords[rxCoords.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${rxCoords[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+  const txPath = buildSmoothPath(txCoords);
+  const retPath = buildSmoothPath(retCoords);
+  const retArea = `${retPath} L${retCoords[retCoords.length - 1].x.toFixed(1)},${baseY.toFixed(1)} L${retCoords[0].x.toFixed(1)},${baseY.toFixed(1)} Z`;
+  const hostPath = buildStepPath(hostCoords);
+
+  const layers = [];
+
+  // UniFi warning severity zone above 20% retry threshold (right axis)
+  if (20 <= retryYMax) {
+    const wy = yRetry(20);
+    layers.push(`<rect x="${padL}" y="${padT}" width="${plotW}" height="${Math.max(0, wy - padT).toFixed(1)}" fill="var(--crit-soft)" opacity="0.45"/>`);
+    layers.push(`<line x1="${padL}" y1="${wy.toFixed(1)}" x2="${W - padR}" y2="${wy.toFixed(1)}" stroke="var(--crit)" stroke-width="1" stroke-dasharray="4 3" opacity="0.55"/>`);
+    layers.push(`<text x="${W - padR - 4}" y="${Math.max(padT + 9, wy - 3).toFixed(1)}" text-anchor="end" fill="var(--crit)" font-size="9.5" font-family="var(--font-mono)" opacity="0.85">20% retry warn</text>`);
+  }
+
+  // Horizontal gridlines
+  const midY = (padT + baseY) / 2;
+  layers.push(`<line x1="${padL}" y1="${padT}" x2="${W - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>`);
+  layers.push(`<line x1="${padL}" y1="${midY.toFixed(1)}" x2="${W - padR}" y2="${midY.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3 3"/>`);
+  layers.push(`<line x1="${padL}" y1="${baseY}" x2="${W - padR}" y2="${baseY}" stroke="var(--border-strong)"/>`);
+
+  // Left Y-axis: Bandwidth (Mbps)
+  layers.push(`<text x="${padL - 6}" y="${padT + 8}" text-anchor="end" fill="var(--accent)" font-size="9.5" font-family="var(--font-mono)">${esc(fmtBwTick(bwYMax))}</text>`);
+  layers.push(`<text x="${padL - 6}" y="${(midY + 3).toFixed(1)}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${esc(fmtBwTick(bwYMax / 2))}</text>`);
+  layers.push(`<text x="${padL - 6}" y="${baseY}" text-anchor="end" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">0</text>`);
+
+  // Right Y-axis: TX Retries (%)
+  layers.push(`<text x="${W - padR + 6}" y="${padT + 8}" text-anchor="start" fill="var(--crit)" font-size="9.5" font-family="var(--font-mono)">${Math.round(retryYMax)}%</text>`);
+  layers.push(`<text x="${W - padR + 6}" y="${(midY + 3).toFixed(1)}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">${Math.round(retryYMax / 2)}%</text>`);
+  layers.push(`<text x="${W - padR + 6}" y="${baseY}" text-anchor="start" fill="var(--text-dim)" font-size="9" font-family="var(--font-mono)">0%</text>`);
+
+  // Bandwidth series (RX filled teal area + TX amber line)
+  layers.push(`<path d="${rxArea}" fill="url(#rf-comb-rx)"/>`);
+  layers.push(`<path d="${rxPath}" fill="none" stroke="var(--accent)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>`);
+  layers.push(`<path d="${txPath}" fill="none" stroke="var(--warn)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>`);
+
+  // TX Retries % series (crimson subtle fill + crisp line on right axis)
+  layers.push(`<path d="${retArea}" fill="url(#rf-comb-ret)"/>`);
+  layers.push(`<path d="${retPath}" fill="none" stroke="var(--crit)" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`);
+
+  // TX Failed burst ticks along baseline
+  const failMax = Math.max(1, ...failNorm);
+  const barW = Math.max(3, Math.min(7, plotW / Math.max(18, n) * 0.5));
+  failNorm.forEach((v, i) => {
+    if (!v || v <= 0) return;
+    const h = Math.max(8, (Math.min(v, failMax) / failMax) * (plotH * 0.48));
+    const x = xAt(i) - barW / 2;
+    layers.push(`<rect x="${x.toFixed(1)}" y="${(baseY - h).toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="1.2" fill="var(--crit)" opacity="0.85"/>`);
+  });
+
+  // Host Count correlated step-line (cyan dashed + inline endpoint badge)
+  const hEnd = hostCoords[hostCoords.length - 1];
+  const curH = hostVals[hostVals.length - 1] ?? 0;
+  layers.push(`<path d="${hostPath}" fill="none" stroke="var(--info)" stroke-width="1.5" stroke-dasharray="4 3" stroke-linejoin="round" opacity="0.9"/>`);
+  layers.push(`<circle cx="${hEnd.x.toFixed(1)}" cy="${hEnd.y.toFixed(1)}" r="3" fill="var(--info)" stroke="var(--surface)" stroke-width="1.3"/>`);
+  layers.push(`<text x="${(hEnd.x - 6).toFixed(1)}" y="${Math.max(padT + 10, hEnd.y - 5).toFixed(1)}" text-anchor="end" fill="var(--info)" font-size="9.5" font-weight="600" font-family="var(--font-mono)">${curH}h</text>`);
+
+  // Live endpoint dots for RX, TX, and Retries
+  const rxEnd = rxCoords[rxCoords.length - 1];
+  const txEnd = txCoords[txCoords.length - 1];
+  const retEnd = retCoords[retCoords.length - 1];
+  layers.push(`<circle cx="${rxEnd.x.toFixed(1)}" cy="${rxEnd.y.toFixed(1)}" r="3.4" fill="var(--accent)" stroke="var(--surface)" stroke-width="1.4"/>`);
+  layers.push(`<circle cx="${txEnd.x.toFixed(1)}" cy="${txEnd.y.toFixed(1)}" r="3" fill="var(--warn)" stroke="var(--surface)" stroke-width="1.3"/>`);
+  layers.push(`<circle cx="${retEnd.x.toFixed(1)}" cy="${retEnd.y.toFixed(1)}" r="3.4" fill="var(--crit)" stroke="var(--surface)" stroke-width="1.4"/>`);
+
+  const legendHtml = legend.map((l) => `
+    <span class="rf-legend-dot${l.dashed ? ' dashed' : ''}">
+      <i style="background:${l.color};"></i>${esc(l.label)}
+    </span>
+  `).join('');
+
+  return `
+    <div class="rf-spark-wrap">
+      <svg class="rf-spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Combined uplink bandwidth, TX retries, failed frames, and host count over time">
+        <defs>
+          <linearGradient id="rf-comb-rx" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.26"/>
+            <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+          </linearGradient>
+          <linearGradient id="rf-comb-ret" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="var(--crit)" stop-opacity="0.16"/>
+            <stop offset="100%" stop-color="var(--crit)" stop-opacity="0.01"/>
+          </linearGradient>
+        </defs>
         ${layers.join('')}
       </svg>
       <div class="rf-spark-legend">
@@ -758,61 +912,46 @@ function renderHotelUplinkCard(model, snap) {
     ariaLabel: 'Uplink stability continuity and host count over time'
   });
 
-  // ---- Chart 4 (UniFi Featured): Contention & Loss (TX Retries % + TX Failed Spikes + Hosts) ----
+  // ---- Combined Chart 4 & 5 (UniFi Hero): Contention, Loss & Actual Uplink Bandwidth ----
   const retryVals = hist.map((p) => p.retryPct || 0);
   const failedVals = hist.map((p) => p.failedDelta || 0);
+  const rxVals = hist.map((p) => p.rxMbps || 0);
+  const txVals = hist.map((p) => p.txMbps || 0);
   const retryPeak = retryVals.length ? Math.max(...retryVals) : retryPct;
   const retryAvg = retryVals.length ? (retryVals.reduce((a, b) => a + b, 0) / retryVals.length) : retryPct;
   const failedWindowTotal = failedVals.reduce((a, b) => a + b, 0);
   const retryYMax = Math.min(100, Math.max(30, Math.ceil((Math.max(retryPeak, 22) * 1.2) / 5) * 5));
-
-  const chart4Html = renderUnifiChart({
-    id: 'rf-retry',
-    height: 112,
-    points: hist,
-    yMin: 0,
-    yMax: retryYMax,
-    yFormat: (v) => `${Math.round(v)}%`,
-    warnLine: { value: 20, label: '20% high', shadeAbove: true },
-    series: [
-      { values: retryVals, color: retryColor, fill: true, fillOpacity: 0.3, width: 2.2 }
-    ],
-    spikes: { values: failedVals, color: 'var(--crit)' },
-    hosts: hostSeries,
-    legend: [
-      { label: 'TX Retries %', color: retryColor },
-      { label: `TX Failed (${failedWindowTotal} recent)`, color: 'var(--crit)' },
-      { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
-    ],
-    spanLabel,
-    ariaLabel: 'UniFi-style TX retries, failed frames, and host count over time'
-  });
-
-  // ---- Chart 5: Actual Uplink Bandwidth (RX ↓ + TX ↑ + Hosts) ----
-  const rxVals = hist.map((p) => p.rxMbps || 0);
-  const txVals = hist.map((p) => p.txMbps || 0);
   const bwYMax = Math.max(1, ...rxVals, ...txVals) * 1.2;
   const fmtBwTick = (v) => (v >= 10 ? `${Math.round(v)}M` : v >= 1 ? `${v.toFixed(1)}M` : `${Math.round(v * 1000)}K`);
-  const chart5Html = renderUnifiChart({
-    id: 'rf-bw',
-    height: 112,
+
+  const combinedChartHtml = renderCombinedContentionBandwidthChart({
     points: hist,
-    yMin: 0,
-    yMax: bwYMax,
-    yFormat: fmtBwTick,
-    series: [
-      { values: rxVals, color: 'var(--accent)', fill: true, fillOpacity: 0.25, width: 2.1 },
-      { values: txVals, color: 'var(--warn)', fill: false, width: 1.7, dot: true }
-    ],
+    rxVals,
+    txVals,
+    retryVals,
+    failedVals,
     hosts: hostSeries,
+    bwYMax,
+    retryYMax,
+    fmtBwTick,
     legend: [
-      { label: 'RX ↓', color: 'var(--accent)' },
-      { label: 'TX ↑', color: 'var(--warn)' },
+      { label: 'RX ↓ (left)', color: 'var(--accent)' },
+      { label: 'TX ↑ (left)', color: 'var(--warn)' },
+      { label: 'TX Retries % (right)', color: 'var(--crit)' },
+      { label: `TX Failed bursts (${failedWindowTotal})`, color: 'var(--crit)' },
       { label: `${curHosts} hosts`, color: 'var(--info)', dashed: true }
     ],
-    spanLabel,
-    ariaLabel: 'Actual uplink RX and TX bandwidth with host count over time'
+    spanLabel
   });
+
+  const contentionDiag = retryPct >= 25
+    ? 'Heavy airtime collisions — expect latency jitter'
+    : retryPct >= 10
+      ? 'Moderate hotel Wi-Fi contention'
+      : 'Low frame contention on uplink';
+  const dropDiag = (sta.sysfs?.tx_dropped || sta.sysfs?.rx_dropped)
+    ? `Queue drops: RX ${sta.sysfs.rx_dropped} / TX ${sta.sysfs.tx_dropped}`
+    : 'Zero kernel queue drops';
 
   return `
     <div class="card">
@@ -881,57 +1020,40 @@ function renderHotelUplinkCard(model, snap) {
             </div>
           </div>
 
-          <!-- Bottom Row: 4. Contention & Loss (UniFi Showcase) · 5. Actual Uplink Bandwidth -->
+          <!-- Bottom Full-Width Hero: Merged 4. Contention & Loss + 5. Actual Uplink Bandwidth -->
           <div class="rf-bento-bottom">
-            <!-- 4. Packet Loss & Contention (UniFi-inspired) -->
             <div class="rf-metric-card rf-featured">
               <div class="rf-metric-head">
-                <span class="metric-label" style="margin:0;">4. Contention &amp; Loss (TX Retries)</span>
-                <div style="display:flex; gap:6px; align-items:center;">
+                <span class="metric-label" style="margin:0;">4. Contention, Loss &amp; Actual Uplink Bandwidth</span>
+                <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                   ${sta.failedDelta > 0 ? `<span class="pill ${sta.failedDelta >= 10 ? 'crit' : 'warn'}">+${sta.failedDelta} failed</span>` : ''}
                   <span class="pill ${retryCls}" title="${sta.liveRetryPct != null ? `Bounded retries/(pkts+retries) over rolling 15s (${sta.winTxPkts} TX pkts)` : `Idle window (${sta.winTxPkts} / ${RETRY_MIN_PKTS} min pkts) — showing session average`}">${sta.liveRetryPct != null ? '15s Rolling' : 'Session Avg'}</span>
+                  <span class="pill">${ceilingMbps && actualMbps != null ? `${utilPct.toFixed(0)}% of ceiling` : 'sysfs'}</span>
                 </div>
               </div>
               <div class="rf-metric-kpis">
-                <div class="rf-metric-val mono" style="color:${retryCls === 'good' ? 'var(--text)' : retryColor};">
-                  ${retryPct.toFixed(1)}% <span style="font-size:0.78rem; font-weight:500; color:var(--text-dim);">TX retries</span>
+                <div style="display:flex; align-items:baseline; gap:18px; flex-wrap:wrap;">
+                  <div class="rf-metric-val mono">
+                    ${sta.rxBps != null ? esc(fmtRate(sta.rxBps)) : '—'} <span style="font-size:0.76rem; font-weight:500; color:var(--accent);">↓</span>
+                    <span style="font-size:0.98rem; font-weight:600; color:var(--text-muted); margin-left:6px;">${sta.txBps != null ? esc(fmtRate(sta.txBps)) : '—'}</span> <span style="font-size:0.76rem; font-weight:500; color:var(--warn);">↑</span>
+                  </div>
+                  <div class="rf-metric-val mono" style="font-size:1.12rem; color:${retryCls === 'good' ? 'var(--text)' : retryColor};">
+                    ${retryPct.toFixed(1)}% <span style="font-size:0.76rem; font-weight:500; color:var(--text-dim);">TX retries</span>
+                  </div>
                 </div>
                 <div class="rf-kpi-strip">
-                  <div class="rf-kpi-item"><span>Peak</span><strong>${retryPeak.toFixed(1)}%</strong></div>
-                  <div class="rf-kpi-item"><span>Avg</span><strong>${retryAvg.toFixed(1)}%</strong></div>
+                  <div class="rf-kpi-item"><span>Peak Retry</span><strong>${retryPeak.toFixed(1)}%</strong></div>
+                  <div class="rf-kpi-item"><span>Avg Retry</span><strong>${retryAvg.toFixed(1)}%</strong></div>
                   <div class="rf-kpi-item"><span>TX Failed</span><strong>${Number(st.tx_failed || 0).toLocaleString()}</strong></div>
                   <div class="rf-kpi-item"><span>Beacon Loss</span><strong>${st.beacon_loss || 0}</strong></div>
+                  <div class="rf-kpi-item"><span>Session ↓ / ↑</span><strong>${esc(fmtBytes(sta.sysfs?.rx_bytes))} / ${esc(fmtBytes(sta.sysfs?.tx_bytes))}</strong></div>
                   <div class="rf-kpi-item"><span>Hosts</span><strong style="color:var(--info);">${curHosts}</strong></div>
                 </div>
               </div>
-              ${chart4Html}
+              ${combinedChartHtml}
               <div class="rf-metric-diag">
-                <span>${retryPct >= 25 ? 'Heavy airtime collisions — expect latency jitter' : retryPct >= 10 ? 'Moderate hotel Wi-Fi contention' : 'Low frame contention on uplink'}</span>
-                <span class="mono">${Number(st.tx_retries || 0).toLocaleString()} retries / ${Number(st.tx_packets || 0).toLocaleString()} pkts</span>
-              </div>
-            </div>
-
-            <!-- 5. Actual Uplink Bandwidth (sysfs) -->
-            <div class="rf-metric-card rf-featured">
-              <div class="rf-metric-head">
-                <span class="metric-label" style="margin:0;">5. Actual Uplink Bandwidth</span>
-                <span class="pill">${ceilingMbps && actualMbps != null ? `${utilPct.toFixed(0)}% of ceiling` : 'sysfs'}</span>
-              </div>
-              <div class="rf-metric-kpis">
-                <div class="rf-metric-val mono">
-                  ${sta.rxBps != null ? esc(fmtRate(sta.rxBps)) : '—'} <span style="font-size:0.76rem; font-weight:500; color:var(--accent);">↓</span>
-                  <span style="font-size:0.95rem; font-weight:600; color:var(--text-muted); margin-left:6px;">${sta.txBps != null ? esc(fmtRate(sta.txBps)) : '—'}</span> <span style="font-size:0.76rem; font-weight:500; color:var(--warn);">↑</span>
-                </div>
-                <div class="rf-kpi-strip">
-                  <div class="rf-kpi-item"><span>Session ↓</span><strong>${esc(fmtBytes(sta.sysfs?.rx_bytes))}</strong></div>
-                  <div class="rf-kpi-item"><span>Session ↑</span><strong>${esc(fmtBytes(sta.sysfs?.tx_bytes))}</strong></div>
-                  <div class="rf-kpi-item"><span>Hosts</span><strong style="color:var(--info);">${curHosts}</strong></div>
-                </div>
-              </div>
-              ${chart5Html}
-              <div class="rf-metric-diag">
-                <span>${(sta.sysfs?.tx_dropped || sta.sysfs?.rx_dropped) ? `Queue drops: RX ${sta.sysfs.rx_dropped} / TX ${sta.sysfs.tx_dropped}` : 'Zero kernel queue drops on uplink'}</span>
-                <span class="mono">/sys/class/net/${esc(sta.ifname)}</span>
+                <span>${esc(contentionDiag)} · ${esc(dropDiag)}</span>
+                <span class="mono">${Number(st.tx_retries || 0).toLocaleString()} retries / ${Number(st.tx_packets || 0).toLocaleString()} pkts · /sys/class/net/${esc(sta.ifname)}</span>
               </div>
             </div>
           </div>
@@ -1129,6 +1251,283 @@ function renderHotspotClientsCard(model) {
   `;
 }
 
+const APP_COLORS = [
+  'var(--accent)',
+  'var(--info)',
+  'var(--good)',
+  'var(--warn)',
+  '#8b5cf6',
+  '#ec4899',
+  'var(--border-strong)'
+];
+
+function fmtPortLabel(p) {
+  const s = String(p || '');
+  if (s === '443/udp') return '443/QUIC';
+  if (s === '443/tcp') return '443/TLS';
+  if (s === '80/tcp') return '80/HTTP';
+  if (s === '5223/tcp') return '5223/APNs';
+  if (s === '5228/tcp') return '5228/Push';
+  if (s === '853/tcp') return '853/DoT';
+  if (s === '53/udp' || s === '53/tcp') return '53/DNS';
+  if (s === '123/udp') return '123/NTP';
+  if (s === '22/tcp') return '22/SSH';
+  const mPlex = s.match(/^(3240[0-9])\//);
+  if (mPlex) return `${mPlex[1]}/Plex`;
+  return s;
+}
+
+function buildClientNameByIp(snap) {
+  const map = new Map();
+  for (const c of (snap?.clients ?? [])) {
+    if (c.ip && c.ip !== '—') map.set(c.ip, c.hostname || c.ip);
+  }
+  if (snap?.localNet?.ip) map.set(snap.localNet.ip, snap.board?.hostname || 'Router');
+  if (snap?.sta?.ipv4) map.set(snap.sta.ipv4, `${snap.board?.hostname || 'Router'} (WAN)`);
+  return map;
+}
+
+function renderDestinationsBody(destData, snap) {
+  if (!destData) {
+    return `<div style="padding:26px 12px; text-align:center; color:var(--text-dim);">Loading active conntrack flows &amp; resolving destinations…</div>`;
+  }
+  if (!destData.conntrack_acct) {
+    return `<div class="banner warn" style="margin-bottom:0;">${icon('alert')}<div>Kernel <code>net.netfilter.nf_conntrack_acct</code> is disabled on this router, so per-destination byte counters are unavailable.</div></div>`;
+  }
+
+  const rawRows = Array.isArray(destData.destinations) ? destData.destinations : [];
+  const ipToHost = buildClientNameByIp(snap);
+  const grandTotal = Math.max(1, Number(destData.total_down_bytes || 0) + Number(destData.total_up_bytes || 0));
+
+  // Build rolled-up App summary for the UniFi-style stacked proportional bar
+  const appMap = new Map();
+  for (const r of rawRows) {
+    const appKey = r.app || r.dns || r.ip;
+    const prev = appMap.get(appKey) || {
+      app: appKey,
+      category: r.category || 'Other',
+      down_bytes: 0,
+      up_bytes: 0,
+      total_bytes: 0,
+      down_bps: 0,
+      up_bps: 0,
+      active_flows: 0,
+      ips: new Set(),
+      domains: new Set(),
+      clients: new Set(),
+      ports: new Set(),
+      dns_source: 'none'
+    };
+    prev.down_bytes += Number(r.down_bytes || 0);
+    prev.up_bytes += Number(r.up_bytes || 0);
+    prev.total_bytes += Number(r.total_bytes || 0);
+    prev.down_bps += Number(r.down_bps || 0);
+    prev.up_bps += Number(r.up_bps || 0);
+    prev.active_flows += Number(r.active_flows || 0);
+    prev.ips.add(r.ip);
+    if (r.dns) prev.domains.add(r.dns);
+    if (r.dns_source === 'dnsmasq') prev.dns_source = 'dnsmasq';
+    else if (r.dns_source === 'ptr' && prev.dns_source === 'none') prev.dns_source = 'ptr';
+    for (const c of (r.clients || [])) prev.clients.add(c);
+    for (const p of (r.ports || [])) prev.ports.add(p);
+    appMap.set(appKey, prev);
+  }
+
+  const appRanked = [...appMap.values()].sort((a, b) => b.total_bytes - a.total_bytes);
+  const appColorMap = new Map();
+  appRanked.slice(0, 6).forEach((a, idx) => appColorMap.set(a.app, APP_COLORS[idx]));
+
+  // Build App Breakdown Stacked Bar (top 6 apps + Other)
+  let stackHtml = '';
+  if (appRanked.length > 0) {
+    const topApps = appRanked.slice(0, 6);
+    const topSum = topApps.reduce((s, a) => s + a.total_bytes, 0);
+    const otherBytes = Math.max(0, grandTotal - topSum);
+    const segments = topApps.map((a, idx) => ({
+      label: a.app,
+      bytes: a.total_bytes,
+      pct: Math.min(100, (a.total_bytes / grandTotal) * 100),
+      color: APP_COLORS[idx]
+    }));
+    if (otherBytes > 0 && appRanked.length > 6) {
+      segments.push({
+        label: 'Other',
+        bytes: otherBytes,
+        pct: Math.min(100, (otherBytes / grandTotal) * 100),
+        color: APP_COLORS[6]
+      });
+    }
+    stackHtml = `
+      <div class="app-stack-wrap">
+        <div class="app-stack-bar" role="img" aria-label="App bandwidth share">
+          ${segments.map((s) => `<div class="app-stack-seg" style="width:${Math.max(1, s.pct).toFixed(1)}%; background:${s.color};" title="${esc(s.label)}: ${esc(fmtBytes(s.bytes))} (${s.pct.toFixed(1)}%)"></div>`).join('')}
+        </div>
+        <div class="app-stack-legend">
+          ${segments.map((s) => `
+            <span class="app-swatch">
+              <i class="app-swatch-dot" style="background:${s.color};"></i>
+              <strong>${esc(s.label)}</strong>
+              <span class="mono">${s.pct.toFixed(1)}%</span>
+              <span class="hint mono">(${esc(fmtBytes(s.bytes))})</span>
+            </span>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  // Choose table items based on mode:
+  //   'app'  -> Grouped by identified App / DNS domain (true App Bandwidth Usage)
+  //   'ip'   -> Individual destination IPs
+  //   'both' -> Individual destination IPs with full App + Resolved DNS + IP display
+  let displayRows;
+  if (destMode === 'app') {
+    displayRows = appRanked.map((a) => ({
+      isGrouped: true,
+      app: a.app,
+      category: a.category,
+      dns: [...a.domains].slice(0, 2).join(', '),
+      dnsCount: a.domains.size,
+      dns_source: a.dns_source,
+      ip: [...a.ips].slice(0, 2).join(', '),
+      ipCount: a.ips.size,
+      down_bytes: a.down_bytes,
+      up_bytes: a.up_bytes,
+      total_bytes: a.total_bytes,
+      down_bps: a.down_bps,
+      up_bps: a.up_bps,
+      active_flows: a.active_flows,
+      clients: [...a.clients],
+      ports: [...a.ports].slice(0, 4)
+    }));
+  } else {
+    displayRows = rawRows.map((r) => ({
+      isGrouped: false,
+      ...r,
+      ipCount: 1,
+      dnsCount: r.dns ? 1 : 0
+    }));
+  }
+
+  // Apply quick filter
+  const q = destFilter.trim().toLowerCase();
+  if (q) {
+    displayRows = displayRows.filter((r) => {
+      const clientNames = (r.clients || []).map((ip) => ipToHost.get(ip) || ip).join(' ');
+      const hay = `${r.app || ''} ${r.category || ''} ${r.dns || ''} ${r.ip || ''} ${clientNames} ${(r.ports || []).join(' ')}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  // Apply sort
+  displayRows.sort((a, b) => {
+    if (destSort === 'live') {
+      const la = (a.down_bps || 0) + (a.up_bps || 0);
+      const lb = (b.down_bps || 0) + (b.up_bps || 0);
+      if (lb !== la) return lb - la;
+    }
+    return (b.total_bytes || 0) - (a.total_bytes || 0);
+  });
+
+  // Slice to Top X
+  const topRows = displayRows.slice(0, destLimit);
+  const maxRowBytes = Math.max(1, ...topRows.map((r) => r.total_bytes || 0));
+
+  if (!topRows.length) {
+    return `${stackHtml}<div style="padding:26px 12px; text-align:center; color:var(--text-dim);">No matching destinations yet.${q ? ' Try clearing the filter.' : ' Browse or stream on a connected device to populate live app & destination usage.'}</div>`;
+  }
+
+  return `
+    ${stackHtml}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>${destMode === 'app' ? 'App / Service' : destMode === 'ip' ? 'Destination IP' : 'App &amp; Destination (DNS / IP)'}</th>
+            <th>Bandwidth Usage</th>
+            <th>Live Rate &amp; Flows</th>
+            <th>Source Hosts</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${topRows.map((r, idx) => {
+            const rank = idx + 1;
+            const color = appColorMap.get(r.app) || 'var(--accent)';
+            const sharePct = Math.min(100, ((r.total_bytes || 0) / grandTotal) * 100);
+            const barPct = Math.min(100, ((r.total_bytes || 0) / maxRowBytes) * 100);
+            const liveTotal = (r.down_bps || 0) + (r.up_bps || 0);
+            const portsHtml = (r.ports || []).slice(0, 3).map((p) => `<span class="dns-src-tag">${esc(fmtPortLabel(p))}</span>`).join(' ');
+            const srcBadge = r.dns_source === 'dnsmasq'
+              ? `<span class="dns-src-tag exact" title="Exact forward DNS query from dnsmasq">DNS</span>`
+              : r.dns_source === 'ptr'
+                ? `<span class="dns-src-tag" title="Reverse DNS PTR lookup">PTR</span>`
+                : '';
+
+            let primaryTitle = '';
+            let secondaryLine = '';
+            if (destMode === 'ip') {
+              primaryTitle = `<strong class="mono">${esc(r.ip)}</strong> ${r.app && r.app !== r.ip ? `<span class="pill">${esc(r.app)}</span>` : ''}`;
+              secondaryLine = `${r.dns ? `<span class="mono">${esc(r.dns)}</span> ${srcBadge}` : `<span class="hint">${esc(r.category || 'Unresolved PTR')}</span>`}`;
+            } else if (destMode === 'app') {
+              primaryTitle = `<span class="app-pill-dot" style="background:${color};"></span><strong>${esc(r.app)}</strong> <span class="pill">${esc(r.category)}</span>`;
+              const ipSummary = r.ipCount > 2 ? `${r.ip} +${r.ipCount - 2} IPs` : r.ip;
+              secondaryLine = `${r.dns ? `<span class="mono">${esc(r.dns)}${r.dnsCount > 2 ? ` +${r.dnsCount - 2}` : ''}</span> ${srcBadge} · ` : ''}<span class="mono hint">${esc(ipSummary)}</span>`;
+            } else {
+              // 'both' mode: App badge + Resolved DNS + Exact IP
+              primaryTitle = `<span class="app-pill-dot" style="background:${color};"></span><strong>${esc(r.app)}</strong> <span class="pill">${esc(r.category)}</span>`;
+              secondaryLine = `${r.dns ? `<span class="mono">${esc(r.dns)}</span> ${srcBadge} · ` : ''}<span class="mono">${esc(r.ip)}</span>`;
+            }
+
+            const clientChips = (r.clients || []).slice(0, 3).map((cip) => {
+              const name = ipToHost.get(cip);
+              return `<span class="pill" title="${esc(cip)}">${esc(name || cip)}</span>`;
+            }).join(' ');
+            const extraClients = (r.clients || []).length > 3 ? ` <span class="hint">+${r.clients.length - 3}</span>` : '';
+
+            return `
+              <tr>
+                <td>
+                  <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
+                    <span class="rank-badge ${rank === 1 ? 'top' : ''}">#${rank}</span>
+                    ${primaryTitle}
+                  </div>
+                  <div class="hint" style="margin-top:3px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    ${secondaryLine}
+                    ${portsHtml}
+                  </div>
+                </td>
+                <td style="min-width:185px;">
+                  <div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px;">
+                    <strong class="mono">${esc(fmtBytes(r.total_bytes))}</strong>
+                    <span class="hint mono">${sharePct.toFixed(1)}%</span>
+                  </div>
+                  <div class="talker-bar"><div class="talker-bar-fill" style="width:${barPct.toFixed(1)}%; background:${color};"></div></div>
+                  <div class="hint mono" style="margin-top:2px;">${esc(fmtBytes(r.down_bytes))} ↓ / ${esc(fmtBytes(r.up_bytes))} ↑</div>
+                </td>
+                <td>
+                  <div class="mono">
+                    ${liveTotal > 0
+                      ? `<strong>${esc(fmtRate(r.down_bps))}</strong> <span class="hint">↓</span> / <strong>${esc(fmtRate(r.up_bps))}</strong> <span class="hint">↑</span>`
+                      : `<span class="hint">Idle</span>`}
+                  </div>
+                  <div class="hint mono" style="margin-top:2px;">
+                    ${r.active_flows > 0 ? `${r.active_flows} active flow${r.active_flows === 1 ? '' : 's'}` : 'Closed (cached)'}
+                  </div>
+                </td>
+                <td>
+                  <div style="display:flex; gap:4px; flex-wrap:wrap; align-items:center;">
+                    ${clientChips || '<span class="hint">—</span>'}${extraClients}
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 function devRoleLabel(devName, snap, rf) {
   const staMatch = rf?.sta?.find((s) => s.ifname === devName);
   if (staMatch) return `WWAN Uplink · ${staMatch.band || 'STA'}`;
@@ -1215,6 +1614,58 @@ export const dataUsageView = {
             <span class="pill">Loading…</span>
           </div>
           <div class="card-body" style="color:var(--text-dim);">Reading per-MAC wireless counters…</div>
+        </div>
+      </div>
+
+      <div class="card" id="du-dest-card">
+        <div class="card-header">
+          <div class="card-title">
+            ${icon('globe')} Top Destinations &amp; App Bandwidth
+            <span class="pill" id="du-dest-meta">Loading…</span>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <select id="du-dest-mode" title="Display and grouping mode" style="width:auto; min-width:120px; padding:4px 8px; font-size:0.82rem;">
+              <option value="both" ${destMode === 'both' ? 'selected' : ''}>Both (App + IP)</option>
+              <option value="app" ${destMode === 'app' ? 'selected' : ''}>DNS / App Grouped</option>
+              <option value="ip" ${destMode === 'ip' ? 'selected' : ''}>IP Addresses</option>
+            </select>
+            <select id="du-dest-limit" title="Number of top destinations" style="width:auto; min-width:92px; padding:4px 8px; font-size:0.82rem;">
+              <option value="5" ${destLimit === 5 ? 'selected' : ''}>Top 5</option>
+              <option value="10" ${destLimit === 10 ? 'selected' : ''}>Top 10</option>
+              <option value="20" ${destLimit === 20 ? 'selected' : ''}>Top 20</option>
+              <option value="50" ${destLimit === 50 ? 'selected' : ''}>Top 50</option>
+            </select>
+            <select id="du-dest-sort" title="Sort destinations" style="width:auto; min-width:118px; padding:4px 8px; font-size:0.82rem;">
+              <option value="total" ${destSort === 'total' ? 'selected' : ''}>Total Volume</option>
+              <option value="live" ${destSort === 'live' ? 'selected' : ''}>Live Rate</option>
+            </select>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="dest-toolbar">
+            <div class="dest-toolbar-group">
+              <input type="text" id="du-dest-filter" class="dest-search" placeholder="Filter app, DNS, IP, host…" value="${esc(destFilter)}">
+              <label class="check-row" style="font-size:0.82rem;">
+                <input type="checkbox" id="du-dest-local" ${destIncludeLocal ? 'checked' : ''}>
+                Include local / private IPs
+              </label>
+            </div>
+            <div class="dest-toolbar-group">
+              <button type="button" class="btn btn-sm" id="du-dest-dnslog" title="Toggle dnsmasq RAM query logging to resolve CDN/edge IPs (without PTR) to exact FQDNs">
+                Exact DNS: <strong id="du-dest-dnslog-val">—</strong>
+              </button>
+              <button type="button" class="btn btn-sm" id="du-dest-reset" title="Reset accumulated session destination counters">
+                ${icon('refresh', 'icon-sm')} Reset
+              </button>
+            </div>
+          </div>
+          <div id="du-dest-body">
+            <div style="padding:26px 12px; text-align:center; color:var(--text-dim);">Loading active conntrack flows &amp; resolving destinations…</div>
+          </div>
+        </div>
+        <div class="card-footer">
+          <span>Passive <code>/proc/net/nf_conntrack</code> byte accounting + cached PTR, CIDR App ID &amp; optional <code>dnsmasq</code> forward DNS.</span>
+          <span id="du-dest-foot-totals" class="mono">—</span>
         </div>
       </div>
 
@@ -1313,10 +1764,41 @@ export const dataUsageView = {
       }
     };
 
+    const renderDestPanel = (destData) => {
+      const bodyEl = container.querySelector('#du-dest-body');
+      if (bodyEl) bodyEl.innerHTML = renderDestinationsBody(destData, latestSnap);
+
+      const metaEl = container.querySelector('#du-dest-meta');
+      if (metaEl && destData) {
+        metaEl.textContent = `${destData.tracked_ips || 0} dests · ${destData.total_flows || 0} flows`;
+      }
+      const dnsValEl = container.querySelector('#du-dest-dnslog-val');
+      const dnsBtn = container.querySelector('#du-dest-dnslog');
+      if (dnsValEl && destData) {
+        dnsValEl.textContent = destData.dns_log_enabled ? 'ON' : 'OFF';
+        if (dnsBtn) dnsBtn.classList.toggle('btn-primary', !!destData.dns_log_enabled);
+      }
+      const footEl = container.querySelector('#du-dest-foot-totals');
+      if (footEl && destData) {
+        footEl.textContent = `Tracked: ${fmtBytes(destData.total_down_bytes)} ↓ / ${fmtBytes(destData.total_up_bytes)} ↑`;
+      }
+    };
+
+    const fetchDestinationsNow = () =>
+      getDestinations(Math.max(destLimit, 50), destIncludeLocal)
+        .then((d) => {
+          if (d) {
+            latestDest = d;
+            renderDestPanel(d);
+          }
+        })
+        .catch(() => {});
+
     const fetchAll = async () => {
-      const [rtRes, rfRes] = await Promise.all([
+      const [rtRes, rfRes, destRes] = await Promise.all([
         getRealtimeStats('interface', selectedDev).catch(() => null),
-        getRfStats().catch(() => null)
+        getRfStats().catch(() => null),
+        getDestinations(Math.max(destLimit, 50), destIncludeLocal).catch(() => null)
       ]);
 
       if (rtRes) {
@@ -1334,7 +1816,67 @@ export const dataUsageView = {
         latestRf = rfRes;
         renderRfPanels(rfRes, false);
       }
+
+      if (destRes) {
+        latestDest = destRes;
+        renderDestPanel(destRes);
+      }
     };
+
+    // Bind Top Destinations controls (mounted once — never disturbed by 2.5s polls)
+    container.querySelector('#du-dest-mode')?.addEventListener('change', (e) => {
+      destMode = e.target.value;
+      if (latestDest) renderDestPanel(latestDest);
+    });
+    container.querySelector('#du-dest-limit')?.addEventListener('change', (e) => {
+      destLimit = Number(e.target.value) || 10;
+      if (latestDest) renderDestPanel(latestDest);
+    });
+    container.querySelector('#du-dest-sort')?.addEventListener('change', (e) => {
+      destSort = e.target.value;
+      if (latestDest) renderDestPanel(latestDest);
+    });
+    container.querySelector('#du-dest-filter')?.addEventListener('input', (e) => {
+      destFilter = e.target.value;
+      if (latestDest) renderDestPanel(latestDest);
+    });
+    container.querySelector('#du-dest-local')?.addEventListener('change', (e) => {
+      destIncludeLocal = !!e.target.checked;
+      fetchDestinationsNow();
+    });
+    container.querySelector('#du-dest-reset')?.addEventListener('click', async () => {
+      try {
+        await resetDestinations();
+        pushToast('Destination bandwidth counters reset.', 'info', 3000);
+        fetchDestinationsNow();
+      } catch (err) {
+        pushToast(`Reset failed: ${err.message}`, 'crit');
+      }
+    });
+    container.querySelector('#du-dest-dnslog')?.addEventListener('click', async () => {
+      const next = !latestDest?.dns_log_enabled;
+      const btn = container.querySelector('#du-dest-dnslog');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await setDnsLogEnabled(next);
+        if (res?.ok) {
+          pushToast(
+            next
+              ? 'Exact DNS domain tracking enabled (RAM syslog via dnsmasq). New connections will show exact FQDNs.'
+              : 'Exact DNS query logging disabled.',
+            next ? 'good' : 'info',
+            4500
+          );
+          fetchDestinationsNow();
+        } else {
+          pushToast('Could not toggle dnsmasq query logging.', 'warn');
+        }
+      } catch (err) {
+        pushToast(`Failed to toggle Exact DNS: ${err.message}`, 'crit');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
 
     container.querySelector('#du-dev')?.addEventListener('change', (e) => {
       selectedDev = e.target.value;

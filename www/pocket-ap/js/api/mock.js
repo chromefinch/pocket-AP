@@ -181,6 +181,42 @@ export function mockUbusCall(object, method, params = {}) {
     if (method === 'apsta_status') {
       return { interfaces: {} };
     }
+    if (method === 'destinations_reset') {
+      state.destOffset = tick;
+      return { ok: true };
+    }
+    if (method === 'dns_log_set') {
+      state.dnsLogEnabled = !!params.enabled;
+      return { ok: true, dns_log_enabled: state.dnsLogEnabled };
+    }
+    if (method === 'destinations') {
+      const dt = Math.max(1, tick - (state.destOffset || 0));
+      const rows = [
+        { ip: '142.251.155.120', dns: state.dnsLogEnabled ? 'rr3---sn-ab5l6nzy.googlevideo.com' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: state.dnsLogEnabled ? 'YouTube' : 'Google / YouTube', category: state.dnsLogEnabled ? 'Streaming' : 'Web / Cloud', down_bytes: 18400000 + dt * 280000, up_bytes: 920000 + dt * 14000, down_bps: 112000, up_bps: 5600, active_flows: 3, clients: ['192.168.8.144'], ports: ['443/udp', '443/tcp'] },
+        { ip: '17.248.186.71', dns: state.dnsLogEnabled ? 'gateway.icloud.com' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: 'Apple / iCloud', category: 'Cloud / OS', down_bytes: 9800000 + dt * 64000, up_bytes: 4200000 + dt * 38000, down_bps: 25600, up_bps: 15200, active_flows: 4, clients: ['192.168.8.144', '192.168.8.163'], ports: ['443/udp', '443/tcp'] },
+        { ip: '17.57.147.4', dns: state.dnsLogEnabled ? 'us-east-courier.push-apple.com.akadns.net' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: 'Apple Push (APNs)', category: 'Cloud / OS', down_bytes: 412000 + dt * 4200, up_bytes: 345000 + dt * 3100, down_bps: 1680, up_bps: 1240, active_flows: 2, clients: ['192.168.8.144', '192.168.8.163'], ports: ['5223/tcp'] },
+        { ip: '104.26.0.190', dns: state.dnsLogEnabled ? 'api.openai.com' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: state.dnsLogEnabled ? 'OpenAI / ChatGPT' : 'Cloudflare', category: state.dnsLogEnabled ? 'AI' : 'CDN', down_bytes: 5400000 + dt * 42000, up_bytes: 1120000 + dt * 9500, down_bps: 16800, up_bps: 3800, active_flows: 2, clients: ['192.168.8.120'], ports: ['443/tcp'] },
+        { ip: '140.82.114.4', dns: 'lb-140-82-114-4-iad.github.com', dns_source: 'ptr', app: 'GitHub', category: 'Developer', down_bytes: 3200000 + dt * 18000, up_bytes: 1850000 + dt * 12000, down_bps: 7200, up_bps: 4800, active_flows: 2, clients: ['192.168.8.120'], ports: ['443/tcp', '22/tcp'] },
+        { ip: '150.171.109.116', dns: state.dnsLogEnabled ? 'teams.microsoft.com' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: state.dnsLogEnabled ? 'Microsoft Teams' : 'Microsoft', category: state.dnsLogEnabled ? 'Video Call' : 'Cloud / OS', down_bytes: 2850000 + dt * 21000, up_bytes: 1410000 + dt * 11000, down_bps: 8400, up_bps: 4400, active_flows: 1, clients: ['192.168.8.120'], ports: ['443/tcp'] },
+        { ip: '172.217.116.4', dns: 'lga25s71-in-f4.1e100.net', dns_source: 'ptr', app: 'Google', category: 'Web / Cloud', down_bytes: 1940000 + dt * 9000, up_bytes: 310000 + dt * 2100, down_bps: 3600, up_bps: 840, active_flows: 2, clients: ['192.168.8.120', '192.168.8.144'], ports: ['443/tcp'] },
+        { ip: '151.101.65.140', dns: state.dnsLogEnabled ? 'www.reddit.com' : '', dns_source: state.dnsLogEnabled ? 'dnsmasq' : 'none', app: state.dnsLogEnabled ? 'Reddit' : 'Fastly CDN', category: state.dnsLogEnabled ? 'Social' : 'CDN', down_bytes: 1420000 + dt * 12000, up_bytes: 180000 + dt * 1200, down_bps: 4800, up_bps: 480, active_flows: 1, clients: ['192.168.8.163'], ports: ['443/tcp'] },
+        { ip: '34.149.226.178', dns: '178.226.149.34.bc.googleusercontent.com', dns_source: 'ptr', app: 'Google Cloud', category: 'Cloud', down_bytes: 840000 + dt * 5000, up_bytes: 240000 + dt * 1800, down_bps: 2000, up_bps: 720, active_flows: 1, clients: ['192.168.8.120'], ports: ['443/tcp'] },
+        { ip: '8.8.4.4', dns: 'dns.google', dns_source: 'ptr', app: 'Google DNS', category: 'DNS', down_bytes: 94000 + dt * 600, up_bytes: 52000 + dt * 400, down_bps: 240, up_bps: 160, active_flows: 1, clients: ['192.168.8.144'], ports: ['853/tcp'] }
+      ].map((r) => ({ ...r, total_bytes: r.down_bytes + r.up_bytes, is_private: false, last_seen: Math.floor(Date.now() / 1000) }));
+      const totalDown = rows.reduce((s, r) => s + r.down_bytes, 0);
+      const totalUp = rows.reduce((s, r) => s + r.up_bytes, 0);
+      return {
+        ts: Math.floor(Date.now() / 1000),
+        uptime_sec: 18420 + tick * 2.5,
+        conntrack_acct: true,
+        dns_log_enabled: !!state.dnsLogEnabled,
+        total_flows: 94,
+        tracked_ips: rows.length,
+        total_down_bytes: totalDown,
+        total_up_bytes: totalUp,
+        destinations: rows
+      };
+    }
     if (method === 'rf_stats') {
       const uptimeSec = 18420 + tick * 2.5;
       const staRx = state.rxCounter + tick * 425000;
