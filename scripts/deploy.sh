@@ -69,13 +69,14 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
+  etc/hotplug.d/iface/97-pocket-ap-adguard \
   | rssh 'tar -C / -xf -'
 
 # 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket, and reload rpcd
 rssh '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
 
   if [ ! -f /usr/lib/ucode/socket.so ]; then
     echo "==> Installing ucode-mod-socket..."

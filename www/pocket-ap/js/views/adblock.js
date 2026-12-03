@@ -366,5 +366,11 @@ export const adblockView = {
     });
   },
 
-  onUpdate() {}
+  onUpdate(container, state, ctx) {
+    // Keep live 24h query/block stats and rule counts updating on 5s polls
+    // without interrupting typing inside the Custom Filtering Rules textarea.
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl.id === 'agh-rules') return;
+    this.render(container, state, ctx);
+  }
 };

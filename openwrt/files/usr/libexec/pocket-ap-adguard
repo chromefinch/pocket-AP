@@ -9,6 +9,9 @@
 set -u
 
 AGH_CONF="/etc/adguardhome/adguardhome.yaml"
+AGH_WORK_DIR="/etc/adguardhome/work"
+# Go's GOMEMLIMIT expects bytes (OpenWrt init passes memlimit verbatim to GOMEMLIMIT)
+AGH_MEMLIMIT_BYTES="134217728"
 AGH_DNS_ADDR="127.0.0.1#5353"
 PORTAL_STATE="/tmp/pocket-ap-portal.state"
 
@@ -54,6 +57,8 @@ dns:
   ratelimit_whitelist: []
   refuse_any: true
   upstream_dns:
+    - '[/pool.ntp.org/]1.1.1.1'
+    - '[/pool.ntp.org/]9.9.9.9'
     - https://dns.cloudflare.com/dns-query
     - https://dns.quad9.net/dns-query
   upstream_dns_file: ""
@@ -227,34 +232,92 @@ disable_dnsmasq_forward() {
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 }
 
+ensure_ntp_upstream() {
+	[ -f "$AGH_CONF" ] || return 1
+	grep -q 'pool\.ntp\.org' "$AGH_CONF" 2>/dev/null && return 1
+	grep -q '^  upstream_dns:' "$AGH_CONF" 2>/dev/null || return 1
+	awk '
+		/^  upstream_dns:[[:space:]]*$/ && !done {
+			print
+			print "    - '\''[/pool.ntp.org/]1.1.1.1'\''"
+			print "    - '\''[/pool.ntp.org/]9.9.9.9'\''"
+			done = 1
+			next
+		}
+		{ print }
+	' "$AGH_CONF" > "${AGH_CONF}.tmp" && mv "${AGH_CONF}.tmp" "$AGH_CONF"
+	chown adguardhome:adguardhome "$AGH_CONF" 2>/dev/null || true
+	chmod 600 "$AGH_CONF" 2>/dev/null || true
+	return 0
+}
+
+has_filter_files() {
+	[ -d "$AGH_WORK_DIR/data/filters" ] || return 1
+	[ -n "$(find "$AGH_WORK_DIR/data/filters" -type f -size +0c 2>/dev/null | head -n 1)" ]
+}
+
+ensure_uci_tuning() {
+	local changed=0
+	local cur_mem cur_work
+	cur_mem="$(uci -q get adguardhome.config.memlimit || true)"
+	cur_work="$(uci -q get adguardhome.config.work_dir || true)"
+	if [ "$cur_mem" != "$AGH_MEMLIMIT_BYTES" ]; then
+		uci -q set "adguardhome.config.memlimit=$AGH_MEMLIMIT_BYTES"
+		changed=1
+	fi
+	if [ "$cur_work" != "$AGH_WORK_DIR" ]; then
+		uci -q set "adguardhome.config.work_dir=$AGH_WORK_DIR"
+		changed=1
+	fi
+	if [ "$changed" = "1" ]; then
+		uci -q commit adguardhome
+		return 0
+	fi
+	return 1
+}
+
+cmd_refresh_if_empty() {
+	[ -x /usr/bin/AdGuardHome ] || return 0
+	agh_listening || return 0
+	has_filter_files && return 0
+	uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
+}
+
 cmd_setup() {
 	if [ ! -x /usr/bin/AdGuardHome ] || [ ! -x /etc/init.d/adguardhome ]; then
 		echo '{"ok":false,"error":"adguardhome package not installed"}'
 		return 1
 	fi
 
-	# Tune AdGuard Home memory limit for travel router RAM footprint
-	uci -q set adguardhome.config.memlimit='96'
-	uci -q commit adguardhome
+	local needs_restart=0
+	# Tune Go GOMEMLIMIT (in bytes!) and persist work_dir on flash so filters survive reboot
+	if ensure_uci_tuning; then
+		needs_restart=1
+	fi
+	mkdir -p /etc/adguardhome "$AGH_WORK_DIR"
 
 	local fresh_cfg=0
 	if [ ! -f "$AGH_CONF" ]; then
 		write_default_config
 		fresh_cfg=1
+		needs_restart=1
 	else
-		chown -R adguardhome:adguardhome /etc/adguardhome 2>/dev/null || true
+		if ensure_ntp_upstream; then
+			needs_restart=1
+		fi
+		chown -R adguardhome:adguardhome /etc/adguardhome "$AGH_WORK_DIR" 2>/dev/null || true
 	fi
 
 	/etc/init.d/adguardhome enable >/dev/null 2>&1 || true
-	if [ "$fresh_cfg" = "1" ] || ! agh_listening; then
+	if [ "$needs_restart" = "1" ] || ! agh_listening; then
 		/etc/init.d/adguardhome restart >/dev/null 2>&1 || true
 	fi
 
 	if wait_for_agh; then
 		enable_dnsmasq_forward
-		if [ "$fresh_cfg" = "1" ]; then
-			# Trigger initial filter list download on fresh install (best-effort)
-			uclient-fetch -q -T 10 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
+		if [ "$fresh_cfg" = "1" ] || ! has_filter_files; then
+			# Populate filter lists on fresh install or when filter dir is empty (best-effort)
+			uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
 		fi
 		echo '{"ok":true,"running":true,"dns_forwarded":true}'
 		return 0
@@ -269,16 +332,21 @@ cmd_enable() {
 		echo '{"ok":false,"error":"adguardhome not installed"}'
 		return 1
 	fi
-	[ -f "$AGH_CONF" ] || write_default_config
+	local needs_restart=0
+	ensure_uci_tuning && needs_restart=1
+	mkdir -p /etc/adguardhome "$AGH_WORK_DIR"
+	[ -f "$AGH_CONF" ] || { write_default_config; needs_restart=1; }
+	chown -R adguardhome:adguardhome /etc/adguardhome "$AGH_WORK_DIR" 2>/dev/null || true
 	/etc/init.d/adguardhome enable >/dev/null 2>&1 || true
-	if ! agh_listening; then
-		/etc/init.d/adguardhome start >/dev/null 2>&1 || true
+	if [ "$needs_restart" = "1" ] || ! agh_listening; then
+		/etc/init.d/adguardhome restart >/dev/null 2>&1 || true
 		wait_for_agh || {
 			echo '{"ok":false,"error":"AdGuard Home failed to start"}'
 			return 1
 		}
 	fi
 	enable_dnsmasq_forward
+	has_filter_files || ( uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true ) &
 	echo '{"ok":true,"enabled":true}'
 }
 
@@ -288,8 +356,9 @@ cmd_disable() {
 }
 
 case "${1:-status}" in
-	setup)   cmd_setup ;;
-	enable)  cmd_enable ;;
-	disable) cmd_disable ;;
-	*)       echo '{"error":"unknown action"}' >&2; exit 1 ;;
+	setup)            cmd_setup ;;
+	enable)           cmd_enable ;;
+	disable)          cmd_disable ;;
+	refresh_if_empty) cmd_refresh_if_empty ;;
+	*)                echo '{"error":"unknown action"}' >&2; exit 1 ;;
 esac

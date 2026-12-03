@@ -45,6 +45,7 @@ define Package/pocket-ap/install
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/95-pocket-ap-portal $(1)/etc/hotplug.d/iface/95-pocket-ap-portal
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/96-pocket-ap-apsta $(1)/etc/hotplug.d/iface/96-pocket-ap-apsta
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/97-pocket-ap-adguard $(1)/etc/hotplug.d/iface/97-pocket-ap-adguard
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-pocket-ap $(1)/etc/uci-defaults/90-pocket-ap
 endef

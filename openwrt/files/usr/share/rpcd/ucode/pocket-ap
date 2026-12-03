@@ -8,6 +8,11 @@
 
 import { access, popen, glob, readfile, writefile, open, mkdir, stat, unlink, chmod } from 'fs';
 
+let socketMod = null;
+try { socketMod = require('socket'); } catch (e) {}
+let uciMod = null;
+try { uciMod = require('uci'); } catch (e) {}
+
 const PERSIST_DIR = '/etc/pocket-ap';
 const AGH_API_BASE = 'http://127.0.0.1:3000/control';
 const AGH_DNS_ADDR = '127.0.0.1#5353';
@@ -212,17 +217,79 @@ function validDomain(d) {
 	return !!match(d, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 }
 
+function aghFetchJsonSocket(path, postObj) {
+	if (!socketMod) return null;
+	let s = socketMod.connect('127.0.0.1', 3000, null, 3000);
+	if (!s) return { ok: false, error: 'connect failed' };
+	let timeoutSec = postObj != null ? 25 : 5;
+	try {
+		if (socketMod.SOL_SOCKET != null && socketMod.SO_RCVTIMEO != null) {
+			s.setopt(socketMod.SOL_SOCKET, socketMod.SO_RCVTIMEO, [timeoutSec, 0]);
+		}
+		if (socketMod.SOL_SOCKET != null && socketMod.SO_SNDTIMEO != null) {
+			s.setopt(socketMod.SOL_SOCKET, socketMod.SO_SNDTIMEO, [5, 0]);
+		}
+	} catch (e) {}
+
+	let req;
+	if (postObj != null) {
+		let body = sprintf('%J', postObj);
+		req = `POST /control${path} HTTP/1.0\r\nHost: 127.0.0.1:3000\r\nContent-Type: application/json\r\nContent-Length: ${length(body)}\r\nConnection: close\r\n\r\n${body}`;
+	} else {
+		req = `GET /control${path} HTTP/1.0\r\nHost: 127.0.0.1:3000\r\nConnection: close\r\n\r\n`;
+	}
+
+	if (s.send(req) == null) {
+		s.close();
+		return { ok: false, error: 'send failed' };
+	}
+
+	let chunks = [];
+	while (true) {
+		let buf = s.recv(8192);
+		if (!buf || !length(buf)) break;
+		push(chunks, buf);
+	}
+	s.close();
+
+	let raw = join('', chunks);
+	let sep = index(raw, '\r\n\r\n');
+	if (sep < 0) return { ok: false, error: 'malformed http' };
+	let hdr = substr(raw, 0, sep);
+	let body = trim(substr(raw, sep + 4));
+	let m = match(hdr, /^HTTP\/[0-9.]+[ \t]+([0-9]+)/);
+	let code = m ? +m[1] : 0;
+	if (code == 401 || code == 403) return { ok: false, auth_required: true, code };
+	if (code < 200 || code >= 300) return { ok: false, code, raw: body };
+	if (!length(body)) return { ok: true, data: {} };
+	try {
+		return { ok: true, data: json(body) };
+	} catch (e) {
+		return { ok: true, raw: body };
+	}
+}
+
 function aghFetchJson(path, postObj) {
+	// Prefer native ucode TCP socket (zero popen/SIGCHLD race inside rpcd uloop!)
+	let sockRes = aghFetchJsonSocket(path, postObj);
+	if (sockRes != null) return sockRes;
+
 	let bin = access('/bin/uclient-fetch') ? '/bin/uclient-fetch' : (access('/usr/bin/uclient-fetch') ? '/usr/bin/uclient-fetch' : null);
 	if (!bin) return { ok: false, error: 'uclient-fetch unavailable' };
 	let url = `${AGH_API_BASE}${path}`;
 	let cmd = postObj != null
-		? `${bin} -q -T 5 --header='Content-Type: application/json' --post-data=${shellquote(sprintf('%J', postObj))} -O - ${shellquote(url)} 2>&1`
-		: `${bin} -q -T 3 -O - ${shellquote(url)} 2>&1`;
+		? `${bin} -q -T 25 --header='Content-Type: application/json' --post-data=${shellquote(sprintf('%J', postObj))} -O - ${shellquote(url)} 2>&1`
+		: `${bin} -q -T 5 -O - ${shellquote(url)} 2>&1`;
 	let fd = popen(cmd);
 	if (!fd) return { ok: false, error: 'popen failed' };
 	let raw = trim(fd.read('all') ?? '');
 	let rc = fd.close();
+	// Note: under rpcd uloop SIGCHLD reaping, fd.close() can return -1 (ECHILD) even on valid JSON
+	if (length(raw) && (substr(raw, 0, 1) == '{' || substr(raw, 0, 1) == '[')) {
+		try {
+			return { ok: true, data: json(raw) };
+		} catch (e) {}
+	}
 	if (rc != 0) {
 		let authReq = index(raw, '401') >= 0 || index(raw, 'Unauthorized') >= 0;
 		return { ok: false, auth_required: authReq, rc, raw };
@@ -236,6 +303,25 @@ function aghFetchJson(path, postObj) {
 }
 
 function isDnsmasqForwardingToAgh() {
+	if (uciMod) {
+		try {
+			let cur = uciMod.cursor();
+			let srv = cur.get('dhcp', '@dnsmasq[0]', 'server');
+			if (type(srv) == 'array') {
+				for (let s in srv) {
+					if (s == AGH_DNS_ADDR) return true;
+				}
+				return false;
+			}
+			if (type(srv) == 'string') {
+				for (let s in split(trim(srv), /\s+/)) {
+					if (s == AGH_DNS_ADDR) return true;
+				}
+				return false;
+			}
+			return false;
+		} catch (e) {}
+	}
 	let fd = popen('uci -q get dhcp.@dnsmasq[0].server 2>/dev/null');
 	if (!fd) return false;
 	let raw = trim(fd.read('all') ?? '');

@@ -13,6 +13,13 @@ let scanning = false;
 let scanError = '';
 let portalResult = null;
 let activeTab = 'nearby'; // 'nearby' | 'saved' | 'portal'
+// Preserve unsaved Generated/Custom MAC & passphrase drafts across re-renders
+const draftMacs = new Map();
+const draftKeys = new Map();
+
+function cardDraftKey(ssid, radioId) {
+  return `${ssid || ''}::${radioId || ''}`;
+}
 
 function randomLocallyAdministeredMac() {
   const bytes = new Uint8Array(6);
@@ -50,7 +57,7 @@ export const wifiClientView = {
         <div class="card-header">
           <div class="card-title">${icon('wifi')} Wi-Fi Client (Travel Repeater)</div>
           <div style="display:flex; gap:8px; align-items:center;">
-            <span class="pill ${sta.wwanUp ? 'good' : sta.configured ? 'warn' : ''}">
+            <span class="pill ${sta.wwanUp ? 'good' : sta.configured ? 'warn' : ''}" data-sta-pill>
               ${sta.wwanUp ? `Connected: ${esc(sta.ssid)}` : sta.configured ? (sta.disabled ? 'Disconnected' : 'Connecting…') : 'Idle'}
             </span>
             <button type="button" class="btn btn-sm" id="btn-scan" ${scanning ? 'disabled' : ''}>
@@ -63,15 +70,15 @@ export const wifiClientView = {
           ${sta.configured ? `
             <div class="grid-2" style="margin-bottom:14px;">
               <div class="kv-box">
-                <div class="kv-row"><span class="kv-k">Upstream SSID</span><span class="kv-v">${esc(sta.ssid || '—')}</span></div>
-                <div class="kv-row"><span class="kv-k">Radio / Channel</span><span class="kv-v">${esc(sta.device || '—')} ${sta.bandLabel ? `(${esc(sta.bandLabel)})` : ''} ${sta.channel ? `• Ch ${esc(sta.channel)}` : ''}${sta.widthMhz ? ` • ${sta.widthMhz} MHz` : ''}${sta.isDfs ? ' <span class="pill warn" style="margin-left:4px;">DFS</span>' : ''}</span></div>
-                <div class="kv-row"><span class="kv-k">Signal / Mode</span><span class="kv-v">${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'} ${sta.crossBandOptimal ? '<span class="pill good" style="margin-left:6px;">Cross-Band</span>' : sta.sharedWithAp ? `<span class="pill ${staNeedsSync || sta.isDfs ? 'warn' : 'info'}" style="margin-left:6px;">Shared AP+STA</span>` : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Upstream SSID</span><span class="kv-v" data-sta-ssid>${esc(sta.ssid || '—')}</span></div>
+                <div class="kv-row"><span class="kv-k">Radio / Channel</span><span class="kv-v" data-sta-radio>${esc(sta.device || '—')} ${sta.bandLabel ? `(${esc(sta.bandLabel)})` : ''} ${sta.channel ? `• Ch ${esc(sta.channel)}` : ''}${sta.widthMhz ? ` • ${sta.widthMhz} MHz` : ''}${sta.isDfs ? ' <span class="pill warn" style="margin-left:4px;">DFS</span>' : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Signal / Mode</span><span class="kv-v" data-sta-signal>${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'} ${sta.crossBandOptimal ? '<span class="pill good" style="margin-left:6px;">Cross-Band</span>' : sta.sharedWithAp ? `<span class="pill ${staNeedsSync || sta.isDfs ? 'warn' : 'info'}" style="margin-left:6px;">Shared AP+STA</span>` : ''}</span></div>
               </div>
               <div class="kv-box">
-                <div class="kv-row"><span class="kv-k">WWAN IPv4</span><span class="kv-v">${esc(sta.ipv4 || 'Pending DHCP')}</span></div>
-                <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v">${esc(sta.gateway || '—')}</span></div>
-                <div class="kv-row"><span class="kv-k">Client MAC</span><span class="kv-v mono" style="font-size:0.84rem;">${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}</span></div>
-                <div class="kv-row"><span class="kv-k">Uptime</span><span class="kv-v">${sta.wwanUp ? esc(fmtUptime(sta.uptime)) : '—'}</span></div>
+                <div class="kv-row"><span class="kv-k">WWAN IPv4</span><span class="kv-v" data-sta-ip>${esc(sta.ipv4 || 'Pending DHCP')}</span></div>
+                <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v" data-sta-gw>${esc(sta.gateway || '—')}</span></div>
+                <div class="kv-row"><span class="kv-k">Client MAC</span><span class="kv-v mono" style="font-size:0.84rem;" data-sta-mac>${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Uptime</span><span class="kv-v" data-sta-uptime>${sta.wwanUp ? esc(fmtUptime(sta.uptime)) : '—'}</span></div>
               </div>
             </div>
 
@@ -147,8 +154,13 @@ export const wifiClientView = {
                     : anyOtherApOn
                       ? 'Cross-Band (Optimal)'
                       : 'Dedicated Radio';
+                  const dKey = cardDraftKey(n.ssid, n.radioId);
+                  const macVal = draftMacs.has(dKey)
+                    ? draftMacs.get(dKey)
+                    : (saved?.macaddr || (isConnected ? sta.customMac : '') || '');
+                  const keyVal = draftKeys.has(dKey) ? draftKeys.get(dKey) : (saved?.key || '');
                   return `
-                    <form class="wifi-card ${isConnected ? 'connected' : ''}" data-join-idx="${idx}">
+                    <form class="wifi-card ${isConnected ? 'connected' : ''}" data-join-idx="${idx}" data-draft-key="${esc(dKey)}">
                       <div class="wifi-card-head">
                         <div class="wifi-card-ssid" title="${esc(n.ssid)}">${icon('wifi', 'icon-sm')} ${esc(n.ssid)}</div>
                         ${isConnected
@@ -173,7 +185,7 @@ export const wifiClientView = {
                       <div class="field" style="margin-bottom:4px;">
                         <label>Passphrase</label>
                         <div class="input-row">
-                          <input type="password" name="key" autocomplete="off" value="${esc(saved?.key || '')}" ${!n.locked || isOwn ? 'disabled' : ''} placeholder="${isOwn ? 'This router’s own hotspot' : n.locked ? 'Enter passphrase' : 'Open network'}">
+                          <input type="password" name="key" autocomplete="off" value="${esc(keyVal)}" ${!n.locked || isOwn ? 'disabled' : ''} placeholder="${isOwn ? 'This router’s own hotspot' : n.locked ? 'Enter passphrase' : 'Open network'}">
                           ${n.locked && !isOwn ? `<button type="button" class="btn btn-sm btn-icon" data-eye title="Show/hide">${icon('eye', 'icon-sm')}</button>` : ''}
                         </div>
                       </div>
@@ -181,10 +193,10 @@ export const wifiClientView = {
                       <div class="field" style="margin-bottom:4px;">
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                           <label>Client MAC</label>
-                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${(saved?.macaddr || (isConnected && sta.customMac)) ? 'color:var(--accent); font-weight:600;' : ''}">${(saved?.macaddr || (isConnected && sta.customMac)) ? 'Custom' : 'Factory'}</span>
+                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${macVal ? 'color:var(--accent); font-weight:600;' : ''}">${macVal ? 'Custom' : 'Factory'}</span>
                         </div>
                         <div class="input-row">
-                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(saved?.macaddr || (isConnected ? sta.customMac : '') || '')}" ${isOwn ? 'disabled' : ''} placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
+                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(macVal)}" ${isOwn ? 'disabled' : ''} placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
                           <button type="button" class="btn btn-sm" data-gen-mac ${isOwn ? 'disabled' : ''} title="Generate random locally-administered unicast MAC">Generate</button>
                           <button type="button" class="btn btn-sm btn-icon" data-clear-card-mac ${isOwn ? 'disabled' : ''} title="Reset to factory MAC" aria-label="Reset to factory MAC">&times;</button>
                         </div>
@@ -215,8 +227,10 @@ export const wifiClientView = {
               <div class="card-grid">
                 ${savedProfiles.map((p, idx) => {
                   const isConnected = sta.wwanUp && sta.ssid === p.ssid;
+                  const dKey = cardDraftKey(p.ssid, p.radioId);
+                  const macVal = draftMacs.has(dKey) ? draftMacs.get(dKey) : (p.macaddr || '');
                   return `
-                    <form class="wifi-card ${isConnected ? 'connected' : ''}" data-saved-form="${idx}">
+                    <form class="wifi-card ${isConnected ? 'connected' : ''}" data-saved-form="${idx}" data-draft-key="${esc(dKey)}">
                       <div class="wifi-card-head">
                         <div class="wifi-card-ssid">${icon('wifi', 'icon-sm')} ${esc(p.ssid)}</div>
                         <span class="pill ${isConnected ? 'good' : 'accent'}">${isConnected ? 'Active' : esc(p.bandLabel || p.radioId)}</span>
@@ -229,10 +243,10 @@ export const wifiClientView = {
                       <div class="field" style="margin-bottom:4px;">
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
                           <label>Client MAC</label>
-                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${p.macaddr ? 'color:var(--accent); font-weight:600;' : ''}">${p.macaddr ? 'Custom' : 'Factory'}</span>
+                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${macVal ? 'color:var(--accent); font-weight:600;' : ''}">${macVal ? 'Custom' : 'Factory'}</span>
                         </div>
                         <div class="input-row">
-                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(p.macaddr || '')}" placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
+                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(macVal)}" placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
                           <button type="button" class="btn btn-sm" data-gen-mac title="Generate random locally-administered unicast MAC">Generate</button>
                           <button type="button" class="btn btn-sm btn-icon" data-clear-card-mac title="Reset to factory MAC" aria-label="Reset to factory MAC">&times;</button>
                         </div>
@@ -369,12 +383,22 @@ export const wifiClientView = {
         badge.style.fontWeight = '600';
       }
     };
+    const saveCardDraft = (el) => {
+      const form = el?.closest('form[data-draft-key]');
+      const dKey = form?.dataset.draftKey;
+      if (!dKey) return;
+      const macEl = form.querySelector('input[name="macaddr"]');
+      const keyEl = form.querySelector('input[name="key"]');
+      if (macEl) draftMacs.set(dKey, macEl.value);
+      if (keyEl && !keyEl.disabled) draftKeys.set(dKey, keyEl.value);
+    };
     container.querySelectorAll('[data-gen-mac]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const field = btn.closest('.field');
         const input = field?.querySelector('input[name="macaddr"]');
         if (!input) return;
         input.value = randomLocallyAdministeredMac();
+        saveCardDraft(input);
         syncMacBadge(field, 'Generated');
       });
     });
@@ -384,11 +408,18 @@ export const wifiClientView = {
         const input = field?.querySelector('input[name="macaddr"]');
         if (!input) return;
         input.value = '';
+        saveCardDraft(input);
         syncMacBadge(field);
       });
     });
     container.querySelectorAll('input[name="macaddr"]').forEach((input) => {
-      input.addEventListener('input', () => syncMacBadge(input.closest('.field')));
+      input.addEventListener('input', () => {
+        saveCardDraft(input);
+        syncMacBadge(input.closest('.field'));
+      });
+    });
+    container.querySelectorAll('form[data-draft-key] input[name="key"]').forEach((input) => {
+      input.addEventListener('input', () => saveCardDraft(input));
     });
 
     // Resync AP+STA button
@@ -465,11 +496,14 @@ export const wifiClientView = {
         submitBtn.textContent = 'Connecting…';
         try {
           const cleanMac = normalizeUnicastMac(rawMac);
+          const dKey = cardDraftKey(net.ssid, net.radioId);
+          draftMacs.delete(dKey);
+          draftKeys.delete(dKey);
           await upsertProfile(net, key, cleanMac);
           const info = await joinWifiRepeater(net, key, { macaddr: cleanMac });
           notifyJoinResult(net, info);
           openRollback(`Join upstream Wi-Fi "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
-          setTimeout(refresh, 2500);
+          setTimeout(refresh, 3000);
         } catch (err) {
           pushToast(err.message || 'Failed to join network.', 'crit');
           submitBtn.disabled = false;
@@ -487,6 +521,9 @@ export const wifiClientView = {
         if (!net || !form) return;
         try {
           const cleanMac = normalizeUnicastMac(form.macaddr ? form.macaddr.value : '');
+          const dKey = cardDraftKey(net.ssid, net.radioId);
+          draftMacs.delete(dKey);
+          draftKeys.delete(dKey);
           await upsertProfile(net, form.key.value, cleanMac);
           pushToast(`Saved "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''} to Known Networks.`, 'good');
           refresh();
@@ -510,6 +547,7 @@ export const wifiClientView = {
         btn.textContent = 'Connecting…';
         try {
           const cleanMac = normalizeUnicastMac(rawMac);
+          draftMacs.delete(cardDraftKey(p.ssid, p.radioId));
           if (cleanMac !== (p.macaddr || '')) {
             const next = savedProfiles.map((item, i) => (i === idx ? { ...item, macaddr: cleanMac } : item));
             await saveWifiProfiles(next).catch(() => {});
@@ -517,7 +555,7 @@ export const wifiClientView = {
           const info = await joinWifiRepeater(p, p.key || '', { macaddr: cleanMac });
           notifyJoinResult(p, info);
           openRollback(`Switch Wi-Fi repeater to "${p.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
-          setTimeout(refresh, 2500);
+          setTimeout(refresh, 3000);
         } catch (err) {
           pushToast(err.message, 'crit');
           btn.disabled = false;
@@ -657,5 +695,34 @@ export const wifiClientView = {
     });
   },
 
-  onUpdate() {}
+  onUpdate(container, state) {
+    const sta = state.snapshot?.sta;
+    if (!sta) return;
+    const pill = container.querySelector('[data-sta-pill]');
+    if (pill) {
+      pill.className = `pill ${sta.wwanUp ? 'good' : sta.configured ? 'warn' : ''}`;
+      pill.textContent = sta.wwanUp
+        ? `Connected: ${sta.ssid}`
+        : sta.configured
+          ? (sta.disabled ? 'Disconnected' : 'Connecting…')
+          : 'Idle';
+    }
+    const ssidEl = container.querySelector('[data-sta-ssid]');
+    if (ssidEl) ssidEl.textContent = sta.ssid || '—';
+    const ipEl = container.querySelector('[data-sta-ip]');
+    if (ipEl) ipEl.textContent = sta.ipv4 || 'Pending DHCP';
+    const gwEl = container.querySelector('[data-sta-gw]');
+    if (gwEl) gwEl.textContent = sta.gateway || '—';
+    const macEl = container.querySelector('[data-sta-mac]');
+    if (macEl) {
+      macEl.innerHTML = `${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}`;
+    }
+    const upEl = container.querySelector('[data-sta-uptime]');
+    if (upEl) upEl.textContent = sta.wwanUp ? fmtUptime(sta.uptime) : '—';
+    const sigEl = container.querySelector('[data-sta-signal]');
+    if (sigEl) {
+      const staNeedsSync = !!(sta.sharedWithAp && (sta.apStateOnRadio === 'desync' || sta.widthConflict || sta.channelConflict));
+      sigEl.innerHTML = `${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'} ${sta.crossBandOptimal ? '<span class="pill good" style="margin-left:6px;">Cross-Band</span>' : sta.sharedWithAp ? `<span class="pill ${staNeedsSync || sta.isDfs ? 'warn' : 'info'}" style="margin-left:6px;">Shared AP+STA</span>` : ''}`;
+    }
+  }
 };

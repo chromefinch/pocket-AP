@@ -1,0 +1,12 @@
+#!/bin/sh
+# Pocket-AP hotplug hook: when WAN/WWAN comes up, populate AdGuard Home filter lists
+# in the background if they are currently empty (e.g. cold boot before NTP/WAN sync).
+[ "$ACTION" = "ifup" ] || exit 0
+case "$INTERFACE" in
+	wan|wwan) ;;
+	*) exit 0 ;;
+esac
+[ -x /usr/libexec/pocket-ap-adguard ] || exit 0
+
+( sleep 8; /usr/libexec/pocket-ap-adguard refresh_if_empty >/dev/null 2>&1 ) &
+exit 0

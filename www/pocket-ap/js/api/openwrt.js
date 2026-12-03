@@ -1004,10 +1004,22 @@ export async function joinWifiRepeater(network, key, options = {}) {
   const netUci = netUciRaw?.values ?? {};
   const wUci = wUciRaw?.values ?? {};
 
+  // OpenWrt 25.12 sets global `dhcp_default_duid` which makes udhcpc send a static
+  // MAC-independent RFC 4361 Client-ID — breaking custom/generated Client MACs by
+  // causing upstream DHCP servers to re-issue the old MAC's IP (ARP/firewall conflict).
+  // `sendclientid: 'hardware'` derives Option 61 from the active STA MAC, and
+  // `hostname: '*'` suppresses leaking the router hostname when spoofing a custom MAC.
+  const wwanCfg = { proto: 'dhcp', sendclientid: 'hardware' };
+  if (cleanMac) {
+    wwanCfg.hostname = '*';
+  }
   if (!netUci.wwan) {
-    await uciAdd('network', 'interface', 'wwan', { proto: 'dhcp' });
+    await uciAdd('network', 'interface', 'wwan', wwanCfg);
   } else {
-    await uciSet('network', 'wwan', { proto: 'dhcp' });
+    await uciSet('network', 'wwan', wwanCfg);
+    if (!cleanMac && netUci.wwan?.hostname === '*') {
+      await uciDelete('network', 'wwan', 'hostname').catch(() => {});
+    }
   }
   // Keep `wireless.<sta>.macaddr` as the single source of truth for the STA radio MAC
   if (netUci.wwan?.macaddr) {
@@ -1724,8 +1736,16 @@ export async function cloneMacAddress(ifaceName, mac) {
   const netUci = netUciRaw?.values ?? {};
   const wUci = wUciRaw?.values ?? {};
 
+  const dhcpPatch = { sendclientid: 'hardware' };
+  if (clean) dhcpPatch.hostname = '*';
+
   if (!netUci[target]) {
-    await uciAdd('network', 'interface', target, { proto: 'dhcp' });
+    await uciAdd('network', 'interface', target, { proto: 'dhcp', ...dhcpPatch });
+  } else {
+    await uciSet('network', target, dhcpPatch);
+    if (!clean && netUci[target]?.hostname === '*') {
+      await uciDelete('network', target, 'hostname').catch(() => {});
+    }
   }
 
   if (target === 'wwan') {
