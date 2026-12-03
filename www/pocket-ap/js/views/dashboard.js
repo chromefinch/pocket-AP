@@ -3,11 +3,140 @@
 import { esc, icon, fmtUptime, fmtRate } from '../utils/dom.js';
 import { renderDeviceIllustration } from '../utils/devices.js';
 import { navigate } from '../state/store.js';
-import { getRealtimeStats } from '../api/openwrt.js';
+import { getRealtimeStats, getRfStats } from '../api/openwrt.js';
 
 let ipTab = 'local'; // 'local' | 'public'
 let selectedDev = '';
 let rtPollHandle = null;
+let latestRfStats = null;
+
+function fmtMbps(mbps) {
+  if (mbps == null || !Number.isFinite(mbps) || mbps <= 0) return '—';
+  if (mbps >= 1000) {
+    const g = mbps / 1000;
+    return `${g >= 10 ? g.toFixed(0) : g.toFixed(2).replace(/\.?0+$/, '')} Gbps`;
+  }
+  return mbps >= 10 ? `${Math.round(mbps)} Mbps` : `${mbps.toFixed(1)} Mbps`;
+}
+
+function estimateRadioCeilingMbps(radio) {
+  const w = Number(radio?.liveWidthMhz) || 20;
+  if (radio?.band === '5' || radio?.band === '6') {
+    if (w >= 160) return 1100;
+    if (w >= 80) return 580;
+    if (w >= 40) return 260;
+    return 120;
+  }
+  return w >= 40 ? 150 : 80;
+}
+
+function computeExpectedMax(devName, snap, rfStats) {
+  if (!devName || !snap) return { label: '—', sub: '', title: '' };
+
+  // 1. Active Wi-Fi Client uplink (STA): use nl80211 expected_throughput_mbps (matches Data Usage RF Ceiling)
+  const rfSta = rfStats?.sta;
+  if (rfSta && rfSta.ifname === devName && rfSta.station) {
+    const st = rfSta.station;
+    const ceil = st.expected_throughput_mbps || (st.tx_bitrate_mbps ? st.tx_bitrate_mbps * 0.55 : null);
+    if (ceil && ceil > 0) {
+      const phyBits = [
+        st.tx_bitrate_mbps ? `${Math.round(st.tx_bitrate_mbps)}↑` : '',
+        st.rx_bitrate_mbps ? `${Math.round(st.rx_bitrate_mbps)}↓` : ''
+      ].filter(Boolean).join('/');
+      return {
+        label: fmtMbps(ceil),
+        sub: phyBits ? `PHY ${phyBits} Mbps` : 'RF ceiling',
+        title: st.expected_throughput_mbps
+          ? `Kernel nl80211 expected throughput ceiling (PHY ${phyBits || '—'} Mbps)`
+          : `Estimated ~55% of Wi-Fi PHY rate (${phyBits || '—'} Mbps)`
+      };
+    }
+  }
+  if (snap.sta?.ifname === devName && snap.sta?.bitrate > 0) {
+    const phy = snap.sta.bitrate > 10000 ? snap.sta.bitrate / 1000 : snap.sta.bitrate;
+    return {
+      label: fmtMbps(phy * 0.55),
+      sub: `PHY ${Math.round(phy)} Mbps`,
+      title: `Estimated ~55% of active Wi-Fi PHY bitrate (${Math.round(phy)} Mbps)`
+    };
+  }
+
+  // 2. Local Hotspot AP interface
+  const rfAp = (rfStats?.aps || []).find((a) => a && a.ifname === devName);
+  if (rfAp && Array.isArray(rfAp.stations) && rfAp.stations.length > 0) {
+    let bestCeil = 0;
+    let bestPhy = 0;
+    for (const st of rfAp.stations) {
+      const c = st.expected_throughput_mbps || (st.tx_bitrate_mbps ? st.tx_bitrate_mbps * 0.55 : 0);
+      if (c > bestCeil) {
+        bestCeil = c;
+        bestPhy = st.tx_bitrate_mbps || st.rx_bitrate_mbps || 0;
+      }
+    }
+    if (bestCeil > 0) {
+      return {
+        label: fmtMbps(bestCeil),
+        sub: bestPhy ? `PHY ${Math.round(bestPhy)} Mbps` : `${rfAp.stations.length} client${rfAp.stations.length === 1 ? '' : 's'}`,
+        title: `Best active client RF ceiling on ${devName}`
+      };
+    }
+  }
+  const matchRadio = (snap.radios || []).find((r) => r.activeIfname === devName);
+  if (matchRadio) {
+    const est = estimateRadioCeilingMbps(matchRadio);
+    const w = matchRadio.liveWidthMhz || 20;
+    return {
+      label: `~${fmtMbps(est)}`,
+      sub: `${matchRadio.bandShort} ${w} MHz est.`,
+      title: `Estimated single-hop Wi-Fi ceiling for ${matchRadio.bandLabel} at ${w} MHz`
+    };
+  }
+
+  // 3. Wired Ethernet or Bridge interface (e.g. eth0, eth1, br-lan)
+  const dev = snap.netDevs?.[devName];
+  let linkSpeed = Number(dev?.link?.speed || 0);
+  if (!linkSpeed && devName === 'br-lan') {
+    const ports = Array.isArray(dev?.ports) ? dev.ports : [];
+    for (const p of ports) {
+      const sp = Number(snap.netDevs?.[p]?.link?.speed || 0);
+      if (sp > linkSpeed) linkSpeed = sp;
+    }
+  }
+  if (linkSpeed > 0 && linkSpeed < 65535) {
+    const tcpMax = linkSpeed * 0.94;
+    const linkLabel = linkSpeed >= 1000 ? `${(linkSpeed / 1000).toFixed(linkSpeed % 1000 === 0 ? 0 : 1)}G` : `${linkSpeed}M`;
+    return {
+      label: fmtMbps(tcpMax),
+      sub: `${linkLabel} Ethernet`,
+      title: `Practical TCP ceiling (~94%) of ${linkLabel} Ethernet link (${linkSpeed} Mbps)`
+    };
+  }
+  // Bridge with no wired carrier: fall back to fastest active AP on LAN
+  if (devName === 'br-lan') {
+    const upRadio = (snap.radios || []).filter((r) => r.runtimeUp).sort((a, b) => estimateRadioCeilingMbps(b) - estimateRadioCeilingMbps(a))[0];
+    if (upRadio) {
+      const est = estimateRadioCeilingMbps(upRadio);
+      return {
+        label: `~${fmtMbps(est)}`,
+        sub: `${upRadio.bandShort} AP est.`,
+        title: `Estimated LAN ceiling via active ${upRadio.bandLabel} Hotspot`
+      };
+    }
+  }
+
+  // 4. WireGuard / tunnel: bounded by active uplink
+  if (/^wg\d*/i.test(devName)) {
+    const upDev = snap.sta?.ifname || snap.uplinks?.ethernet?.device;
+    if (upDev && upDev !== devName) {
+      const base = computeExpectedMax(upDev, snap, rfStats);
+      if (base.label !== '—') {
+        return { label: base.label, sub: `via ${upDev}`, title: `Bounded by active uplink (${upDev})` };
+      }
+    }
+  }
+
+  return { label: '—', sub: '', title: '' };
+}
 
 function fmtSpan(firstMs, lastMs) {
   const sec = Math.max(0, Math.round((lastMs - firstMs) / 1000));
@@ -469,6 +598,11 @@ export const dashboardView = {
           <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:center; margin-bottom:12px;">
             <div><span class="pill accent">RX Download</span> <strong class="mono" id="dash-rt-rx">—</strong></div>
             <div><span class="pill warn">TX Upload</span> <strong class="mono" id="dash-rt-tx">—</strong></div>
+            <div id="dash-rt-max-wrap" style="margin-left:auto; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span class="pill">Expected Max</span>
+              <strong class="mono" id="dash-rt-max">—</strong>
+              <span class="hint" id="dash-rt-max-sub" style="font-size:0.76rem;"></span>
+            </div>
           </div>
           <div class="chart-wrap" id="dash-rt-chart">
             <div style="padding:42px 0; text-align:center; color:var(--text-dim);">Loading live samples for <code>${esc(selectedDev)}</code>…</div>
@@ -480,9 +614,24 @@ export const dashboardView = {
     const topMount = container.querySelector('#dash-top-mount');
     if (topMount) this.bindTopEvents(topMount, state, ctx);
 
+    let currentSnap = snap;
+    const renderExpectedMax = () => {
+      const info = computeExpectedMax(selectedDev, currentSnap, latestRfStats);
+      const maxEl = container.querySelector('#dash-rt-max');
+      const subEl = container.querySelector('#dash-rt-max-sub');
+      const wrapEl = container.querySelector('#dash-rt-max-wrap');
+      if (maxEl) maxEl.textContent = info.label;
+      if (subEl) subEl.textContent = info.sub ? `(${info.sub})` : '';
+      if (wrapEl && info.title) wrapEl.title = info.title;
+    };
+
     const fetchChart = async () => {
       try {
-        const res = await getRealtimeStats('interface', selectedDev);
+        const [res, rf] = await Promise.all([
+          getRealtimeStats('interface', selectedDev),
+          getRfStats().catch(() => null)
+        ]);
+        if (rf) latestRfStats = rf;
         const rates = buildRates(res?.result ?? []);
         const chartEl = container.querySelector('#dash-rt-chart');
         const rxEl = container.querySelector('#dash-rt-rx');
@@ -491,20 +640,31 @@ export const dashboardView = {
         const last = rates[rates.length - 1];
         if (rxEl) rxEl.textContent = last ? fmtRate(last.rx) : '0 bps';
         if (txEl) txEl.textContent = last ? fmtRate(last.tx) : '0 bps';
+        renderExpectedMax();
       } catch { /* ignore transient error */ }
     };
 
+    renderExpectedMax();
+
     container.querySelector('#dash-rt-dev')?.addEventListener('change', (e) => {
       selectedDev = e.target.value;
+      renderExpectedMax();
       fetchChart();
     });
 
     fetchChart();
     rtPollHandle = setInterval(fetchChart, 2500);
+    container._updateDashSnap = (nextSnap) => {
+      currentSnap = nextSnap;
+      renderExpectedMax();
+    };
   },
 
   onUpdate(container, state, ctx) {
     if (!state?.snapshot) return;
+    if (typeof container._updateDashSnap === 'function') {
+      container._updateDashSnap(state.snapshot);
+    }
     const topMount = container.querySelector('#dash-top-mount');
     if (topMount) {
       topMount.innerHTML = this.renderTop(state.snapshot);
