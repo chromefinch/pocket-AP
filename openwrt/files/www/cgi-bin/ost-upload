@@ -1,0 +1,11 @@
+#!/bin/sh
+# Pocket-AP OpenSpeedTest upload & ping/jitter endpoint for OpenWrt uhttpd.
+# - GET / HEAD (Ping & Jitter): responds 200 OK immediately.
+# - POST (Upload throughput): drains payload straight to /dev/null.
+if [ "${REQUEST_METHOD:-GET}" = "POST" ]; then
+	dd bs=65536 of=/dev/null 2>/dev/null || cat >/dev/null 2>&1 || true
+fi
+printf 'Status: 200 OK\r\n'
+printf 'Content-Type: application/octet-stream\r\n'
+printf 'Cache-Control: no-store, no-cache, must-revalidate\r\n'
+printf 'Content-Length: 0\r\n\r\n'

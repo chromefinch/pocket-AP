@@ -30,6 +30,12 @@ endef
 define Package/pocket-ap/install
 	$(INSTALL_DIR) $(1)/www/pocket-ap
 	$(CP) ../www/pocket-ap/* $(1)/www/pocket-ap/
+	$(INSTALL_DIR) $(1)/www/speedtest
+	$(CP) ../www/speedtest/* $(1)/www/speedtest/
+	$(INSTALL_DIR) $(1)/www/cgi-bin
+	$(INSTALL_BIN) ./files/www/cgi-bin/ost-upload $(1)/www/cgi-bin/ost-upload
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-speedtest $(1)/etc/init.d/pocket-ap-speedtest
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/pocket-ap.json $(1)/usr/share/rpcd/acl.d/pocket-ap.json
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode

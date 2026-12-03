@@ -20,6 +20,7 @@ import { networkingView } from './views/networking.js';
 import { vpnView } from './views/vpn.js';
 import { adblockView } from './views/adblock.js';
 import { dataUsageView } from './views/data-usage.js';
+import { speedtestView } from './views/speedtest.js';
 import { systemView } from './views/system.js';
 import { luciView } from './views/luci.js';
 
@@ -33,6 +34,7 @@ const VIEWS = {
   vpn: vpnView,
   adblock: adblockView,
   'data-usage': dataUsageView,
+  speedtest: speedtestView,
   system: systemView,
   luci: luciView
 };

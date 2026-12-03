@@ -13,6 +13,7 @@ export const NAV_ITEMS = [
   { id: 'vpn', label: 'VPN', icon: 'vpn' },
   { id: 'adblock', label: 'AdGuard Home', icon: 'adblock' },
   { id: 'data-usage', label: 'Data Usage', icon: 'chart' },
+  { id: 'speedtest', label: 'Speed Test', icon: 'speed' },
   { id: 'system', label: 'System', icon: 'system' }
 ];
 

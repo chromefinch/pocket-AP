@@ -53,11 +53,11 @@ rssh() {
   ssh -o "ControlPath=${CTL_SOCK}" -o ControlMaster=no "${USER}@${ROUTER}" "$@"
 }
 
-# 1. Deploy static web app to /www/pocket-ap (never touches /www/index.html or LuCI)
-rssh 'mkdir -p /www/pocket-ap /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button'
-tar -C "${ROOT_DIR}/www" -cf - pocket-ap | rssh 'rm -rf /www/pocket-ap && tar -C /www -xf - && chown -R root:root /www/pocket-ap'
+# 1. Deploy static web apps to /www/pocket-ap and /www/speedtest (never touches /www/index.html or LuCI)
+rssh 'mkdir -p /www/pocket-ap /www/speedtest /www/cgi-bin /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button /etc/init.d'
+tar -C "${ROOT_DIR}/www" -cf - pocket-ap speedtest | rssh 'rm -rf /www/pocket-ap /www/speedtest && tar -C /www -xf - && chown -R root:root /www/pocket-ap /www/speedtest'
 
-# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, and hardware switch handler
+# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, OpenSpeedTest CGI/init, and hardware switch handler
 tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/share/rpcd/acl.d/pocket-ap.json \
   usr/share/rpcd/ucode/pocket-ap \
@@ -66,17 +66,19 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/libexec/pocket-ap-switch \
   usr/libexec/pocket-ap-adguard \
   usr/libexec/pocket-ap-client-survey \
+  www/cgi-bin/ost-upload \
+  etc/init.d/pocket-ap-speedtest \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
   etc/hotplug.d/iface/97-pocket-ap-adguard \
   | rssh 'tar -C / -xf -'
 
-# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket, and reload rpcd
+# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + OpenSpeedTest, and reload rpcd
 rssh '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
 
   if [ ! -f /usr/lib/ucode/socket.so ]; then
     echo "==> Installing ucode-mod-socket..."
@@ -111,6 +113,10 @@ rssh '
     /usr/libexec/pocket-ap-adguard setup || echo "WARN: AdGuard Home setup returned non-zero"
   fi
 
+  echo "==> Enabling OpenSpeedTest RAM payload (/www/speedtest/)..."
+  /etc/init.d/pocket-ap-speedtest enable >/dev/null 2>&1 || true
+  /etc/init.d/pocket-ap-speedtest start
+
   /etc/init.d/rpcd restart
   sleep 1
   ubus -v list pocket-ap
@@ -119,5 +125,6 @@ rssh '
 echo ""
 echo "==> Pocket-AP deployed successfully!"
 echo "    Pocket-AP URL:    http://${ROUTER}/pocket-ap/"
+echo "    Speed Test URL:   http://${ROUTER}/speedtest/"
 echo "    AdGuard Home UI:  http://${ROUTER}:3000/"
 echo "    Stock LuCI:       http://${ROUTER}/"

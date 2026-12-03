@@ -1,0 +1,56 @@
+#!/bin/sh /etc/rc.common
+# Pocket-AP OpenSpeedTest RAM payload generator (zero flash wear, recreates on boot).
+# Creates a 30 MiB incompressible payload in /tmp (tmpfs) symlinked from /www/speedtest/downloading
+# and ensures uhttpd allows enough concurrent CGI workers for 6 parallel upload streams + /ubus.
+
+START=95
+STOP=10
+
+PAYLOAD_DIR="/tmp/pocket-ap-speedtest"
+PAYLOAD_FILE="$PAYLOAD_DIR/downloading"
+LINK_PATH="/www/speedtest/downloading"
+TARGET_BYTES=31457280
+
+start() {
+	mkdir -p "$PAYLOAD_DIR"
+
+	# Generate 30 MiB incompressible payload in RAM by repeating one 1 MiB random chunk 30x
+	CUR_SIZE=0
+	if [ -f "$PAYLOAD_FILE" ]; then
+		CUR_SIZE="$(wc -c < "$PAYLOAD_FILE" 2>/dev/null || echo 0)"
+	fi
+	if [ "$CUR_SIZE" -ne "$TARGET_BYTES" ]; then
+		SEED="$PAYLOAD_DIR/.seed1m"
+		TMP="$PAYLOAD_DIR/.downloading.tmp"
+		dd if=/dev/urandom of="$SEED" bs=1048576 count=1 2>/dev/null || dd if=/dev/zero of="$SEED" bs=1048576 count=1 2>/dev/null
+		: > "$TMP"
+		i=0
+		while [ "$i" -lt 30 ]; do
+			cat "$SEED" >> "$TMP"
+			i=$((i + 1))
+		done
+		rm -f "$SEED"
+		mv -f "$TMP" "$PAYLOAD_FILE"
+		chmod 644 "$PAYLOAD_FILE"
+	fi
+
+	if [ -d /www/speedtest ]; then
+		ln -sfn "$PAYLOAD_FILE" "$LINK_PATH"
+	fi
+
+	# Ensure uhttpd allows >= 12 concurrent CGI/ubus workers so 6 upload streams don't starve Pocket-AP
+	CUR_MAX="$(uci -q get uhttpd.main.max_requests || echo 3)"
+	case "$CUR_MAX" in
+		''|*[!0-9]*) CUR_MAX=3 ;;
+	esac
+	if [ "$CUR_MAX" -lt 12 ]; then
+		uci -q set uhttpd.main.max_requests='12'
+		uci -q commit uhttpd
+		/etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+	fi
+}
+
+stop() {
+	rm -f "$LINK_PATH" "$PAYLOAD_FILE"
+	rmdir "$PAYLOAD_DIR" 2>/dev/null || true
+}
