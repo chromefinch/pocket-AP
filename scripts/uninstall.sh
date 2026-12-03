@@ -9,6 +9,9 @@ ssh "${USER}@${ROUTER}" '
   if [ -x /usr/libexec/pocket-ap-portal ]; then
     /usr/libexec/pocket-ap-portal stop >/dev/null 2>&1 || true
   fi
+  if [ -x /usr/libexec/pocket-ap-adguard ]; then
+    /usr/libexec/pocket-ap-adguard disable >/dev/null 2>&1 || true
+  fi
   if [ -f /etc/pocket-ap/index.html.luci-orig ]; then
     cp /etc/pocket-ap/index.html.luci-orig /www/index.html
   fi
@@ -18,6 +21,7 @@ ssh "${USER}@${ROUTER}" '
   rm -f /usr/libexec/pocket-ap-portal
   rm -f /usr/libexec/pocket-ap-apsta
   rm -f /usr/libexec/pocket-ap-switch
+  rm -f /usr/libexec/pocket-ap-adguard
   rm -f /etc/rc.button/BTN_0
   rm -f /etc/hotplug.d/iface/95-pocket-ap-portal
   rm -f /etc/hotplug.d/iface/96-pocket-ap-apsta

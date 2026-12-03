@@ -15,7 +15,7 @@ define Package/pocket-ap
   CATEGORY:=LuCI
   SUBMENU:=1. Collections
   TITLE:=Pocket-AP travel router web interface for OpenWrt
-  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base
+  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome
   PKGARCH:=all
 endef
 
@@ -38,6 +38,7 @@ define Package/pocket-ap/install
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-portal $(1)/usr/libexec/pocket-ap-portal
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-apsta $(1)/usr/libexec/pocket-ap-apsta
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-switch $(1)/usr/libexec/pocket-ap-switch
+	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-adguard $(1)/usr/libexec/pocket-ap-adguard
 	$(INSTALL_DIR) $(1)/etc/rc.button
 	$(INSTALL_BIN) ./files/etc/rc.button/BTN_0 $(1)/etc/rc.button/BTN_0
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface

@@ -11,7 +11,7 @@ let activeTab = 'overview';
 let sysLogs = [];
 let loadingLogs = false;
 
-const KEY_SERVICES = ['dnsmasq', 'firewall', 'network', 'uhttpd', 'dropbear', 'rpcd', 'openvpn', 'adblock', 'adblock-fast', 'travelmate', 'tailscale'];
+const KEY_SERVICES = ['dnsmasq', 'adguardhome', 'firewall', 'network', 'uhttpd', 'dropbear', 'rpcd', 'openvpn', 'travelmate', 'tailscale'];
 
 const SWITCH_ACTIONS = [
   { id: 'none', label: 'No Action (Disabled)', desc: 'Hardware toggle switch does nothing.' },

@@ -1283,7 +1283,8 @@ function renderDestinationsBody(destData, snap) {
     prev.active_flows += Number(r.active_flows || 0);
     prev.ips.add(r.ip);
     if (r.dns) prev.domains.add(r.dns);
-    if (r.dns_source === 'dnsmasq') prev.dns_source = 'dnsmasq';
+    if (r.dns_source === 'adguard') prev.dns_source = 'adguard';
+    else if (r.dns_source === 'dnsmasq' && prev.dns_source !== 'adguard') prev.dns_source = 'dnsmasq';
     else if (r.dns_source === 'ptr' && prev.dns_source === 'none') prev.dns_source = 'ptr';
     for (const c of (r.clients || [])) prev.clients.add(c);
     for (const p of (r.ports || [])) prev.ports.add(p);
@@ -1414,11 +1415,13 @@ function renderDestinationsBody(destData, snap) {
             const barPct = Math.min(100, ((r.total_bytes || 0) / maxRowBytes) * 100);
             const liveTotal = (r.down_bps || 0) + (r.up_bps || 0);
             const portsHtml = (r.ports || []).slice(0, 3).map((p) => `<span class="dns-src-tag">${esc(fmtPortLabel(p))}</span>`).join(' ');
-            const srcBadge = r.dns_source === 'dnsmasq'
-              ? `<span class="dns-src-tag exact" title="Exact forward DNS query from dnsmasq">DNS</span>`
-              : r.dns_source === 'ptr'
-                ? `<span class="dns-src-tag" title="Reverse DNS PTR lookup">PTR</span>`
-                : '';
+            const srcBadge = r.dns_source === 'adguard'
+              ? `<span class="dns-src-tag exact" title="Exact forward DNS query from AdGuard Home">AGH</span>`
+              : r.dns_source === 'dnsmasq'
+                ? `<span class="dns-src-tag exact" title="Exact forward DNS query from dnsmasq">DNS</span>`
+                : r.dns_source === 'ptr'
+                  ? `<span class="dns-src-tag" title="Reverse DNS PTR lookup">PTR</span>`
+                  : '';
 
             let primaryTitle = '';
             let secondaryLine = '';
@@ -1600,8 +1603,9 @@ export const dataUsageView = {
               </label>
             </div>
             <div class="dest-toolbar-group">
-              <button type="button" class="btn btn-sm" id="du-dest-dnslog" title="Toggle dnsmasq RAM query logging to resolve CDN/edge IPs (without PTR) to exact FQDNs">
-                Exact DNS: <strong id="du-dest-dnslog-val">—</strong>
+              <span class="pill" id="du-dest-agh-pill" style="display:none;" title="Resolving destination IPs directly from AdGuard Home's in-memory query log">DNS: AdGuard Home</span>
+              <button type="button" class="btn btn-sm" id="du-dest-dnslog" title="Toggle dnsmasq RAM query logging (fallback when AdGuard Home is paused or bypassed)">
+                dnsmasq Log: <strong id="du-dest-dnslog-val">—</strong>
               </button>
               <button type="button" class="btn btn-sm" id="du-dest-reset" title="Reset accumulated session destination counters">
                 ${icon('refresh', 'icon-sm')} Reset
@@ -1613,7 +1617,7 @@ export const dataUsageView = {
           </div>
         </div>
         <div class="card-footer">
-          <span>Passive <code>/proc/net/nf_conntrack</code> byte accounting + cached PTR, CIDR App ID &amp; optional <code>dnsmasq</code> forward DNS.</span>
+          <span>Passive <code>/proc/net/nf_conntrack</code> byte accounting + AdGuard Home query log, cached PTR &amp; CIDR App ID.</span>
           <span id="du-dest-foot-totals" class="mono">—</span>
         </div>
       </div>
@@ -1682,11 +1686,16 @@ export const dataUsageView = {
       if (metaEl && destData) {
         metaEl.textContent = `${destData.tracked_ips || 0} dests · ${destData.total_flows || 0} flows`;
       }
+      const aghPill = container.querySelector('#du-dest-agh-pill');
+      if (aghPill && destData) {
+        aghPill.style.display = destData.agh_dns_active ? 'inline-flex' : 'none';
+        aghPill.className = 'pill good';
+      }
       const dnsValEl = container.querySelector('#du-dest-dnslog-val');
       const dnsBtn = container.querySelector('#du-dest-dnslog');
       if (dnsValEl && destData) {
         dnsValEl.textContent = destData.dns_log_enabled ? 'ON' : 'OFF';
-        if (dnsBtn) dnsBtn.classList.toggle('btn-primary', !!destData.dns_log_enabled);
+        if (dnsBtn) dnsBtn.classList.toggle('btn-primary', !!destData.dns_log_enabled && !destData.agh_dns_active);
       }
       const footEl = container.querySelector('#du-dest-foot-totals');
       if (footEl && destData) {

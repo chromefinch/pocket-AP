@@ -8,8 +8,8 @@ const state = {
     { ssid: 'GrandHotel_Guest', radioId: 'radio1', bandLabel: '5 GHz', encryption: 'psk2', key: 'guest2026', locked: true, bssid: 'AA:BB:CC:11:22:33', savedAt: 1795600000 },
     { ssid: 'CafeEspresso_5G', radioId: 'radio1', bandLabel: '5 GHz', encryption: 'sae-mixed', key: 'latte1234', locked: true, bssid: 'AA:BB:CC:77:88:99', savedAt: 1795500000 }
   ],
-  adblockEnabled: true,
-  adblockDomains: ['doubleclick.net', 'googlesyndication.com', 'ads.facebook.com', 'telemetry.example.com'],
+  aghEnabled: true,
+  aghRules: ['||metrics.icloud.com^', '||telemetry.microsoft.com^'],
   wireless: {
     radio0: { '.type': 'wifi-device', '.name': 'radio0', type: 'mac80211', band: '2g', channel: '6', htmode: 'HE20', country: 'US', disabled: '0' },
     default_radio0: { '.type': 'wifi-iface', '.name': 'default_radio0', device: 'radio0', network: 'lan', mode: 'ap', ssid: 'Pocket-AP-2.4G', encryption: 'sae-mixed', key: 'travelrouter123', disabled: '0', hidden: '0', isolate: '0', wmm: '1' },
@@ -42,7 +42,8 @@ const state = {
     firewall: { start: 19, enabled: true, running: true },
     uhttpd: { start: 50, enabled: true, running: true },
     dropbear: { start: 19, enabled: true, running: true },
-    network: { start: 20, enabled: true, running: true }
+    network: { start: 20, enabled: true, running: true },
+    adguardhome: { start: 19, enabled: true, running: true }
   },
   rxCounter: 148200000,
   txCounter: 42600000
@@ -111,9 +112,7 @@ export function mockUbusCall(object, method, params = {}) {
           wireguard: true,
           openvpn: false,
           tailscale: false,
-          adblock: false,
-          adblock_fast: false,
-          adguardhome: false,
+          adguardhome: true,
           travelmate: false,
           vnstat: false,
           usb_tether: false,
@@ -181,6 +180,37 @@ export function mockUbusCall(object, method, params = {}) {
     if (method === 'apsta_status') {
       return { interfaces: {} };
     }
+    if (method === 'channel_survey') {
+      const dev = String(params.device || '');
+      const is2g = dev.includes('phy0') || dev.includes('radio0');
+      const channels = is2g
+        ? [
+            { channel: 1, freq: 2412, band: '2.4 GHz', time_ms: 110, busy_ms: 68, busy_pct: 61.8, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 2, freq: 2417, band: '2.4 GHz', time_ms: 110, busy_ms: 34, busy_pct: 30.9, noise_dbm: -90, is_dfs: false, in_use: false },
+            { channel: 3, freq: 2422, band: '2.4 GHz', time_ms: 110, busy_ms: 21, busy_pct: 19.1, noise_dbm: -90, is_dfs: false, in_use: false },
+            { channel: 4, freq: 2427, band: '2.4 GHz', time_ms: 110, busy_ms: 18, busy_pct: 16.4, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 5, freq: 2432, band: '2.4 GHz', time_ms: 110, busy_ms: 24, busy_pct: 21.8, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 6, freq: 2437, band: '2.4 GHz', time_ms: 110, busy_ms: 26, busy_pct: 23.6, noise_dbm: -92, is_dfs: false, in_use: true },
+            { channel: 7, freq: 2442, band: '2.4 GHz', time_ms: 110, busy_ms: 22, busy_pct: 20.0, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 8, freq: 2447, band: '2.4 GHz', time_ms: 110, busy_ms: 15, busy_pct: 13.6, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 9, freq: 2452, band: '2.4 GHz', time_ms: 110, busy_ms: 19, busy_pct: 17.3, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 10, freq: 2457, band: '2.4 GHz', time_ms: 110, busy_ms: 38, busy_pct: 34.5, noise_dbm: -90, is_dfs: false, in_use: false },
+            { channel: 11, freq: 2462, band: '2.4 GHz', time_ms: 110, busy_ms: 54, busy_pct: 49.1, noise_dbm: -91, is_dfs: false, in_use: false }
+          ]
+        : [
+            { channel: 36, freq: 5180, band: '5 GHz', time_ms: 116, busy_ms: 32, busy_pct: 27.6, noise_dbm: -92, is_dfs: false, in_use: true },
+            { channel: 40, freq: 5200, band: '5 GHz', time_ms: 116, busy_ms: 14, busy_pct: 12.1, noise_dbm: -92, is_dfs: false, in_use: false },
+            { channel: 44, freq: 5220, band: '5 GHz', time_ms: 116, busy_ms: 28, busy_pct: 24.1, noise_dbm: -92, is_dfs: false, in_use: false },
+            { channel: 48, freq: 5240, band: '5 GHz', time_ms: 116, busy_ms: 5, busy_pct: 4.3, noise_dbm: -92, is_dfs: false, in_use: false },
+            { channel: 52, freq: 5260, band: '5 GHz', time_ms: 116, busy_ms: 3, busy_pct: 2.6, noise_dbm: -92, is_dfs: true, in_use: false },
+            { channel: 149, freq: 5745, band: '5 GHz', time_ms: 116, busy_ms: 18, busy_pct: 15.5, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 153, freq: 5765, band: '5 GHz', time_ms: 116, busy_ms: 4, busy_pct: 3.4, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 157, freq: 5785, band: '5 GHz', time_ms: 116, busy_ms: 1, busy_pct: 0.9, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 161, freq: 5805, band: '5 GHz', time_ms: 116, busy_ms: 7, busy_pct: 6.0, noise_dbm: -91, is_dfs: false, in_use: false },
+            { channel: 165, freq: 5825, band: '5 GHz', time_ms: 116, busy_ms: 1, busy_pct: 0.9, noise_dbm: -91, is_dfs: false, in_use: false }
+          ];
+      return { device: dev, ts: Math.floor(Date.now() / 1000), channels };
+    }
     if (method === 'destinations_reset') {
       state.destOffset = tick;
       return { ok: true };
@@ -209,6 +239,7 @@ export function mockUbusCall(object, method, params = {}) {
         ts: Math.floor(Date.now() / 1000),
         uptime_sec: 18420 + tick * 2.5,
         conntrack_acct: true,
+        agh_dns_active: !!state.aghEnabled && !state.portalActive,
         dns_log_enabled: !!state.dnsLogEnabled,
         total_flows: 94,
         tracked_ips: rows.length,
@@ -464,13 +495,63 @@ export function mockUbusCall(object, method, params = {}) {
       state.landingMode = params.mode === 'pocket-ap' ? 'pocket-ap' : 'luci';
       return { ok: true, mode: state.landingMode };
     }
-    if (method === 'adblock_get') {
-      return { enabled: state.adblockEnabled, count: state.adblockDomains.length, domains: [...state.adblockDomains] };
+    if (method === 'agh_status') {
+      const q = 4820 + tick * 7;
+      const b = 912 + tick * 2;
+      return {
+        installed: true,
+        configured: true,
+        running: true,
+        dns_forwarded: !!state.aghEnabled && !state.portalActive,
+        portal_bypassed: !!state.portalActive && !!state.aghEnabled,
+        auth_required: false,
+        ui_port: 3000,
+        dns_port: 5353,
+        protection_enabled: !!state.aghEnabled,
+        filtering_enabled: true,
+        version: '1.0.0',
+        doh_active: true,
+        dot_active: false,
+        upstream_dns: ['https://dns.cloudflare.com/dns-query', 'https://dns.quad9.net/dns-query'],
+        upstream_stats: [
+          { server: 'https://dns.cloudflare.com:443/dns-query', count: 2940 },
+          { server: 'https://dns.quad9.net:443/dns-query', count: 1880 }
+        ],
+        stats: {
+          num_dns_queries: q,
+          num_blocked_filtering: b,
+          blocked_pct: Number(((b * 100) / q).toFixed(1)),
+          avg_processing_time_ms: 14.2,
+          top_blocked_domains: [
+            { domain: 'doubleclick.net', count: 248 },
+            { domain: 'app-measurement.com', count: 184 },
+            { domain: 'metrics.icloud.com', count: 142 },
+            { domain: 'graph.instagram.com', count: 96 }
+          ]
+        },
+        filters: [
+          { id: 1, name: 'AdGuard DNS filter', enabled: true, rules_count: 199560, last_updated: new Date().toISOString() },
+          { id: 2, name: 'AdAway Default Blocklist', enabled: true, rules_count: 6540, last_updated: new Date().toISOString() },
+          { id: 5, name: 'OISD Blocklist Small', enabled: true, rules_count: 63753, last_updated: new Date().toISOString() }
+        ],
+        total_rules: 269853,
+        user_rules: [...state.aghRules]
+      };
     }
-    if (method === 'adblock_set') {
-      state.adblockEnabled = !!params.enabled;
-      state.adblockDomains = Array.isArray(params.domains) ? params.domains : [];
-      return { ok: true, enabled: state.adblockEnabled, count: state.adblockDomains.length, domains: [...state.adblockDomains] };
+    if (method === 'agh_toggle') {
+      state.aghEnabled = !!params.enabled;
+      return { ok: true, status: mockUbusCall('pocket-ap', 'agh_status') };
+    }
+    if (method === 'agh_rules_set') {
+      state.aghRules = Array.isArray(params.rules) ? [...params.rules] : [];
+      return { ok: true, count: state.aghRules.length, rules: [...state.aghRules], status: mockUbusCall('pocket-ap', 'agh_status') };
+    }
+    if (method === 'agh_refresh') {
+      return { ok: true, updated: 3, status: mockUbusCall('pocket-ap', 'agh_status') };
+    }
+    if (method === 'agh_setup') {
+      state.aghEnabled = true;
+      return { ok: true, status: mockUbusCall('pocket-ap', 'agh_status') };
     }
     if (method === 'diag') {
       if (params.action === 'portal_check') {

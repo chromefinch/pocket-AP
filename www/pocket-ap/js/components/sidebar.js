@@ -10,7 +10,7 @@ export const NAV_ITEMS = [
   { id: 'dhcp', label: 'DHCP Server', icon: 'dhcp' },
   { id: 'networking', label: 'Networking', icon: 'network' },
   { id: 'vpn', label: 'VPN', icon: 'vpn' },
-  { id: 'adblock', label: 'Ad Blocking', icon: 'adblock' },
+  { id: 'adblock', label: 'AdGuard Home', icon: 'adblock' },
   { id: 'data-usage', label: 'Data Usage', icon: 'chart' },
   { id: 'system', label: 'System', icon: 'system' }
 ];
@@ -58,8 +58,9 @@ function navBadge(id, snap) {
   if (id === 'vpn' && snap.vpn.active) {
     return `<span class="nav-badge good">${snap.vpn.killSwitch ? 'KS' : 'on'}</span>`;
   }
-  if (id === 'adblock' && snap.adblock.active) {
-    return `<span class="nav-badge good">on</span>`;
+  if (id === 'adblock') {
+    if (snap.adblock.portalBypassed) return `<span class="nav-badge warn">portal</span>`;
+    if (snap.adblock.active) return `<span class="nav-badge good">on</span>`;
   }
   return '';
 }

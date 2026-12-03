@@ -314,9 +314,9 @@ export const dashboardView = {
                   ${icon('bridge', 'icon-lg')}
                   <span>Bridged</span>
                 </a>
-                <a href="#adblock" class="status-item ${snap.adblock.active ? 'active' : ''}" data-go="adblock">
+                <a href="#adblock" class="status-item ${snap.adblock.portalBypassed ? 'warn' : snap.adblock.active ? 'active' : ''}" data-go="adblock">
                   ${icon('adblock', 'icon-lg')}
-                  <span>Adblock</span>
+                  <span>AdGuard</span>
                 </a>
                 <a href="#vpn" class="status-item ${snap.vpn.active ? 'active' : ''}" data-go="vpn">
                   ${icon('vpn', 'icon-lg')}
@@ -411,8 +411,8 @@ export const dashboardView = {
         </div>
         <div class="metric-card">
           <div class="metric-label">Travel Safeguards</div>
-          <div class="metric-val">${snap.vpn.killSwitch ? 'Kill-Switch' : snap.travel.rebindProtection ? 'Protected' : 'Portal Mode'}</div>
-          <div class="metric-sub">DNS Rebind: ${snap.travel.rebindProtection ? 'On' : 'Off (Captive Portal)'}</div>
+          <div class="metric-val">${snap.portal?.active ? 'Portal Mode' : snap.vpn.killSwitch ? 'Kill-Switch' : snap.travel.rebindProtection ? 'Protected' : 'Relaxed'}</div>
+          <div class="metric-sub">Rebind: ${snap.travel.rebindProtection ? 'On' : 'Off'} · AdGuard: ${snap.adblock.portalBypassed ? 'Bypassed (Portal)' : snap.adblock.active ? 'Active' : 'Off'}</div>
         </div>
       </div>
     `;

@@ -33,7 +33,7 @@ export function renderPortalBanner(mount, state, { refresh }) {
       p.wwan_dns ? `WWAN DNS: ${p.wwan_dns}` : 'Using DHCP DNS',
       p.wwan_search ? `Domain: ${p.wwan_search}` : null,
       p.route_switched ? 'Routing via WWAN' : null,
-      p.adblock_paused ? 'Adblock Paused' : null,
+      p.adblock_paused ? 'AdGuard Home Bypassed' : null,
       p.killswitch_paused ? 'VPN Kill-Switch Paused' : null
     ].filter(Boolean);
 
@@ -107,7 +107,7 @@ export function renderPortalBanner(mount, state, { refresh }) {
           </div>
         </div>
         <div class="portal-banner-body">
-          Temporarily allows private-IP hotel/guest DNS (<code>${esc(p.wwan_search || p.wwan_dns || 'wwan')}</code>), pauses Adblock/Kill-Switch, and <strong>automatically restores all safeguards</strong> the moment you finish signing in.
+          Temporarily allows private-IP hotel/guest DNS (<code>${esc(p.wwan_search || p.wwan_dns || 'wwan')}</code>), bypasses AdGuard Home / Kill-Switch, and <strong>automatically restores all safeguards</strong> the moment you finish signing in.
         </div>
       </div>
     `;

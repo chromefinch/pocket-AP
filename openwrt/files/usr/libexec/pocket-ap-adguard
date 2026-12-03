@@ -1,0 +1,295 @@
+#!/bin/sh
+# Pocket-AP Turnkey AdGuard Home Provisioner & dnsmasq Wiring Helper
+# Architecture:
+#   - dnsmasq stays on port 53 (DHCP, .lan hostnames, Captive Portal overrides, Data Usage Exact DNS)
+#   - AdGuard Home runs on 127.0.0.1:5353 (DNS) and 0.0.0.0:3000 (Web UI / REST API)
+#   - When enabled, dnsmasq forwards upstream queries to 127.0.0.1#5353 (noresolv=1)
+#   - Captive Portal Login Mode (pocket-ap-portal) cleanly bypasses 127.0.0.1#5353 & restores it afterward.
+
+set -u
+
+AGH_CONF="/etc/adguardhome/adguardhome.yaml"
+AGH_DNS_ADDR="127.0.0.1#5353"
+PORTAL_STATE="/tmp/pocket-ap-portal.state"
+
+agh_listening() {
+	uclient-fetch -q -T 2 -O /dev/null "http://127.0.0.1:3000/control/status" 2>/dev/null
+}
+
+wait_for_agh() {
+	local i=0
+	while [ "$i" -lt 16 ]; do
+		if agh_listening; then
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+write_default_config() {
+	mkdir -p /etc/adguardhome
+	cat > "$AGH_CONF" <<'EOF'
+http:
+  pprof:
+    port: 6060
+    enabled: false
+  address: 0.0.0.0:3000
+  session_ttl: 720h
+users: []
+auth_attempts: 5
+block_auth_min: 15
+http_proxy: ""
+language: ""
+theme: auto
+dns:
+  bind_hosts:
+    - 127.0.0.1
+  port: 5353
+  anonymize_client_ip: false
+  ratelimit: 0
+  ratelimit_subnet_len_ipv4: 24
+  ratelimit_subnet_len_ipv6: 56
+  ratelimit_whitelist: []
+  refuse_any: true
+  upstream_dns:
+    - https://dns.cloudflare.com/dns-query
+    - https://dns.quad9.net/dns-query
+  upstream_dns_file: ""
+  bootstrap_dns:
+    - 1.1.1.1
+    - 9.9.9.9
+    - 8.8.8.8
+  fallback_dns:
+    - 1.1.1.1
+    - 9.9.9.9
+  upstream_mode: load_balance
+  fastest_timeout: 1s
+  allowed_clients: []
+  disallowed_clients: []
+  blocked_hosts:
+    - version.bind
+    - id.server
+    - hostname.bind
+  trusted_proxies:
+    - 127.0.0.0/8
+    - ::1/128
+  cache_size: 4194304
+  cache_ttl_min: 0
+  cache_ttl_max: 0
+  cache_optimistic: true
+  bogus_nxdomain: []
+  aaaa_disabled: false
+  enable_dnssec: false
+  edns_client_subnet:
+    custom_ip: ""
+    enabled: false
+    use_custom: false
+  max_goroutines: 150
+  handle_ddr: true
+  ipset: []
+  ipset_file: ""
+  bootstrap_prefer_ipv6: false
+  upstream_timeout: 5s
+  private_networks: []
+  use_private_ptr_resolvers: true
+  local_ptr_upstreams: []
+  use_dns64: false
+  dns64_prefixes: []
+  serve_http3: false
+  use_http3_upstreams: false
+  serve_plain_dns: true
+  hostsfile_enabled: true
+tls:
+  enabled: false
+  server_name: ""
+  force_https: false
+  port_https: 443
+  port_dns_over_tls: 853
+  port_dns_over_quic: 853
+  port_dnscrypt: 0
+  dnscrypt_config_file: ""
+  allow_unencrypted_doh: false
+  certificate_chain: ""
+  private_key: ""
+  certificate_path: ""
+  private_key_path: ""
+  strict_sni_check: false
+querylog:
+  dir_path: ""
+  ignored: []
+  interval: 24h
+  size_memory: 1000
+  enabled: true
+  file_enabled: false
+statistics:
+  dir_path: ""
+  ignored: []
+  interval: 24h
+  enabled: true
+filters:
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_1.txt
+    name: AdGuard DNS filter
+    id: 1
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_2.txt
+    name: AdAway Default Blocklist
+    id: 2
+  - enabled: true
+    url: https://adguardteam.github.io/HostlistsRegistry/assets/filter_5.txt
+    name: OISD Blocklist Small
+    id: 5
+whitelist_filters: []
+user_rules: []
+dhcp:
+  enabled: false
+filtering:
+  blocking_ipv4: ""
+  blocking_ipv6: ""
+  blocked_services:
+    schedule:
+      time_zone: Local
+    ids: []
+  protection_disabled_until: null
+  safe_search:
+    enabled: false
+  blocking_mode: default
+  parental_block_host: family-block.dns.adguard.com
+  safebrowsing_block_host: standard-block.dns.adguard.com
+  rewrites: []
+  safebrowsing_cache_size: 1048576
+  safesearch_cache_size: 1048576
+  parental_cache_size: 1048576
+  cache_time: 30
+  filters_update_interval: 24
+  blocked_response_ttl: 10
+  filtering_enabled: true
+  parental_enabled: false
+  safebrowsing_enabled: false
+  protection_enabled: true
+clients:
+  runtime_sources:
+    whois: true
+    arp: true
+    rdns: true
+    dhcp: true
+    hosts: true
+  persistent: []
+log:
+  enabled: true
+  file: ""
+  max_backups: 0
+  max_size: 10
+  max_age: 3
+  compress: false
+  local_time: false
+  verbose: false
+os:
+  group: ""
+  user: ""
+  rlimit_nofile: 0
+schema_version: 29
+EOF
+	chown -R adguardhome:adguardhome /etc/adguardhome 2>/dev/null || true
+	chmod 700 /etc/adguardhome
+	chmod 600 "$AGH_CONF"
+}
+
+enable_dnsmasq_forward() {
+	# Never override active Captive Portal Login Mode
+	[ -f "$PORTAL_STATE" ] && return 0
+
+	# Clean up any legacy Pocket-AP dnsmasq adblock sinkhole file
+	rm -f /tmp/dnsmasq.*.d/pocket-ap-adblock.conf /tmp/dnsmasq.d/pocket-ap-adblock.conf 2>/dev/null || true
+
+	local cur_servers
+	cur_servers="$(uci -q get dhcp.@dnsmasq[0].server || true)"
+	uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
+	uci -q add_list "dhcp.@dnsmasq[0].server=$AGH_DNS_ADDR"
+	uci -q set dhcp.@dnsmasq[0].noresolv='1'
+	uci -q commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+disable_dnsmasq_forward() {
+	[ -f "$PORTAL_STATE" ] && return 0
+	local cur_servers
+	cur_servers="$(uci -q get dhcp.@dnsmasq[0].server || true)"
+	uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null || true
+	for s in $cur_servers; do
+		[ "$s" = "$AGH_DNS_ADDR" ] && continue
+		uci -q add_list "dhcp.@dnsmasq[0].server=$s"
+	done
+	uci -q set dhcp.@dnsmasq[0].noresolv='0'
+	uci -q commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
+}
+
+cmd_setup() {
+	if [ ! -x /usr/bin/AdGuardHome ] || [ ! -x /etc/init.d/adguardhome ]; then
+		echo '{"ok":false,"error":"adguardhome package not installed"}'
+		return 1
+	fi
+
+	# Tune AdGuard Home memory limit for travel router RAM footprint
+	uci -q set adguardhome.config.memlimit='96'
+	uci -q commit adguardhome
+
+	local fresh_cfg=0
+	if [ ! -f "$AGH_CONF" ]; then
+		write_default_config
+		fresh_cfg=1
+	else
+		chown -R adguardhome:adguardhome /etc/adguardhome 2>/dev/null || true
+	fi
+
+	/etc/init.d/adguardhome enable >/dev/null 2>&1 || true
+	if [ "$fresh_cfg" = "1" ] || ! agh_listening; then
+		/etc/init.d/adguardhome restart >/dev/null 2>&1 || true
+	fi
+
+	if wait_for_agh; then
+		enable_dnsmasq_forward
+		if [ "$fresh_cfg" = "1" ]; then
+			# Trigger initial filter list download on fresh install (best-effort)
+			uclient-fetch -q -T 10 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
+		fi
+		echo '{"ok":true,"running":true,"dns_forwarded":true}'
+		return 0
+	fi
+
+	echo '{"ok":false,"error":"AdGuard Home did not respond on port 3000 within timeout"}'
+	return 1
+}
+
+cmd_enable() {
+	if [ ! -x /etc/init.d/adguardhome ]; then
+		echo '{"ok":false,"error":"adguardhome not installed"}'
+		return 1
+	fi
+	[ -f "$AGH_CONF" ] || write_default_config
+	/etc/init.d/adguardhome enable >/dev/null 2>&1 || true
+	if ! agh_listening; then
+		/etc/init.d/adguardhome start >/dev/null 2>&1 || true
+		wait_for_agh || {
+			echo '{"ok":false,"error":"AdGuard Home failed to start"}'
+			return 1
+		}
+	fi
+	enable_dnsmasq_forward
+	echo '{"ok":true,"enabled":true}'
+}
+
+cmd_disable() {
+	disable_dnsmasq_forward
+	echo '{"ok":true,"enabled":false}'
+}
+
+case "${1:-status}" in
+	setup)   cmd_setup ;;
+	enable)  cmd_enable ;;
+	disable) cmd_disable ;;
+	*)       echo '{"error":"unknown action"}' >&2; exit 1 ;;
+esac

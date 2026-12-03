@@ -1202,6 +1202,135 @@ tbody tr:hover { background: var(--surface-alt); }
   color: var(--good);
 }
 
+/* Channel Utilization Survey (Hotspot) */
+.ch-survey-panel {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ch-survey-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ch-survey-rec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.81rem;
+}
+.ch-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 5px;
+  height: 128px;
+  padding: 16px 6px 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.ch-bar-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  padding: 2px 1px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s;
+}
+.ch-bar-col:hover {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+}
+.ch-bar-col.is-rec {
+  border-color: var(--good);
+  background: var(--good-soft);
+}
+.ch-bar-col.is-cur {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.ch-bar-pct {
+  font-size: 0.66rem;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  line-height: 1;
+}
+.ch-bar-track {
+  position: relative;
+  width: 100%;
+  max-width: 24px;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  background: color-mix(in srgb, var(--border) 45%, transparent);
+  border-radius: 3px 3px 2px 2px;
+  overflow: hidden;
+}
+.ch-bar-peak {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--crit);
+  opacity: 0.85;
+  pointer-events: none;
+}
+.ch-survey-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 0.78rem;
+}
+.ch-bar-fill {
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.25s ease;
+}
+.ch-bar-fill.good { background: var(--good); }
+.ch-bar-fill.warn { background: var(--warn); }
+.ch-bar-fill.crit { background: var(--crit); }
+.ch-bar-num {
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  line-height: 1.1;
+}
+.ch-bar-col.is-pref .ch-bar-num {
+  font-weight: 700;
+  color: var(--text);
+}
+.ch-bar-aps {
+  font-size: 0.62rem;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  line-height: 1;
+}
+
 /* Modal */
 .modal-backdrop {
   position: fixed;

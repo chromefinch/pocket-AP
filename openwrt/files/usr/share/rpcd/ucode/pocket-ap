@@ -2,22 +2,22 @@
 // Exposes the `pocket-ap` ubus object for travel-router telemetry,
 // safe diagnostics & captive-portal detection, saved Wi-Fi profiles,
 // GL.iNet-style default landing page switching (Pocket-AP <-> LuCI),
-// WireGuard live stats, and lightweight dnsmasq custom adblock management.
+// WireGuard live stats, passive RF & app telemetry, and AdGuard Home DNS management.
 
 'use strict';
 
 import { access, popen, glob, readfile, writefile, open, mkdir, stat, unlink, chmod } from 'fs';
 
 const PERSIST_DIR = '/etc/pocket-ap';
-const ADBLOCK_FILE = '/etc/pocket-ap/adblock-domains.txt';
-const ADBLOCK_BASENAME = 'pocket-ap-adblock.conf';
+const AGH_API_BASE = 'http://127.0.0.1:3000/control';
+const AGH_DNS_ADDR = '127.0.0.1#5353';
 const WIFI_PROFILES_FILE = '/etc/pocket-ap/wifi-profiles.json';
 const SWITCH_CFG_FILE = '/etc/pocket-ap/switch.json';
 const SWITCH_LAST_FILE = '/tmp/pocket-ap-switch.last';
 const WWW_INDEX = '/www/index.html';
 const LUCI_INDEX_BACKUP = '/etc/pocket-ap/index.html.luci-orig';
 const POCKET_AP_INDEX_MARKER = '<!-- pocket-ap-landing -->';
-const MAX_ADBLOCK_DOMAINS = 5000;
+const MAX_AGH_RULES = 2000;
 const MAX_WIFI_PROFILES = 50;
 
 const POCKET_AP_LANDING_HTML = `<!doctype html>
@@ -62,16 +62,6 @@ function writeSecretFile(path, content) {
 	f.close();
 	chmod(path, 0o600);
 	return true;
-}
-
-function resolveDnsmasqConfDir() {
-	let dirs = glob('/tmp/dnsmasq.*.d') ?? [];
-	if (length(dirs) > 0) return dirs[0];
-	return '/tmp/dnsmasq.d';
-}
-
-function resolveDnsmasqConfPath() {
-	return `${resolveDnsmasqConfDir()}/${ADBLOCK_BASENAME}`;
 }
 
 function shellquote(s) {
@@ -139,8 +129,6 @@ function detectCapabilities() {
 		wireguard: hasBinary(['/usr/bin/wg', '/sbin/wg']) || !!access('/lib/netifd/proto/wireguard.sh'),
 		openvpn: hasBinary(['/usr/sbin/openvpn', '/usr/bin/openvpn']),
 		tailscale: hasBinary(['/usr/sbin/tailscale', '/usr/bin/tailscale']),
-		adblock: !!access('/etc/init.d/adblock'),
-		adblock_fast: !!access('/etc/init.d/adblock-fast'),
 		adguardhome: !!access('/etc/init.d/adguardhome') || hasBinary(['/usr/bin/AdGuardHome']),
 		travelmate: !!access('/etc/init.d/travelmate'),
 		vnstat: hasBinary(['/usr/bin/vnstat', '/usr/sbin/vnstat']),
@@ -224,56 +212,222 @@ function validDomain(d) {
 	return !!match(d, /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 }
 
-function readAdblockDomains() {
-	let raw = readfile(ADBLOCK_FILE);
-	let domains = [];
-	if (raw) {
-		for (let line in split(raw, '\n')) {
-			let d = lc(trim(line));
-			if (length(d) && substr(d, 0, 1) != '#' && validDomain(d))
-				push(domains, d);
-		}
+function aghFetchJson(path, postObj) {
+	let bin = access('/bin/uclient-fetch') ? '/bin/uclient-fetch' : (access('/usr/bin/uclient-fetch') ? '/usr/bin/uclient-fetch' : null);
+	if (!bin) return { ok: false, error: 'uclient-fetch unavailable' };
+	let url = `${AGH_API_BASE}${path}`;
+	let cmd = postObj != null
+		? `${bin} -q -T 5 --header='Content-Type: application/json' --post-data=${shellquote(sprintf('%J', postObj))} -O - ${shellquote(url)} 2>&1`
+		: `${bin} -q -T 3 -O - ${shellquote(url)} 2>&1`;
+	let fd = popen(cmd);
+	if (!fd) return { ok: false, error: 'popen failed' };
+	let raw = trim(fd.read('all') ?? '');
+	let rc = fd.close();
+	if (rc != 0) {
+		let authReq = index(raw, '401') >= 0 || index(raw, 'Unauthorized') >= 0;
+		return { ok: false, auth_required: authReq, rc, raw };
 	}
-	let confPath = resolveDnsmasqConfPath();
-	let enabled = !!access(confPath);
-	return { enabled, count: length(domains), domains, conf_path: confPath };
+	if (!length(raw)) return { ok: true, data: {} };
+	try {
+		return { ok: true, data: json(raw) };
+	} catch (e) {
+		return { ok: true, raw };
+	}
 }
 
-function syncAdblockConf(enabled, domains) {
-	let confDir = resolveDnsmasqConfDir();
-	let confPath = `${confDir}/${ADBLOCK_BASENAME}`;
-	ensurePersistDir();
-	if (!stat(confDir)) mkdir(confDir, 0o755);
+function isDnsmasqForwardingToAgh() {
+	let fd = popen('uci -q get dhcp.@dnsmasq[0].server 2>/dev/null');
+	if (!fd) return false;
+	let raw = trim(fd.read('all') ?? '');
+	fd.close();
+	for (let s in split(raw, /\s+/)) {
+		if (s == AGH_DNS_ADDR) return true;
+	}
+	return false;
+}
 
+function readAghStatus() {
+	let installed = !!access('/etc/init.d/adguardhome') && hasBinary(['/usr/bin/AdGuardHome']);
+	let configured = !!access('/etc/adguardhome/adguardhome.yaml');
+	let dnsForwarded = isDnsmasqForwardingToAgh();
+	let portalBypassed = false;
+	let portalRaw = readfile('/tmp/pocket-ap-portal.state');
+	if (portalRaw && index(portalRaw, "ORIG_ADBLOCK='1'") >= 0) {
+		portalBypassed = true;
+	}
+
+	if (!installed) {
+		return {
+			installed: false,
+			configured: false,
+			running: false,
+			dns_forwarded: false,
+			portal_bypassed: false,
+			auth_required: false,
+			ui_port: 3000,
+			dns_port: 5353,
+			protection_enabled: false,
+			filtering_enabled: false,
+			version: '',
+			stats: { num_dns_queries: 0, num_blocked_filtering: 0, blocked_pct: 0, avg_processing_time_ms: 0, top_blocked_domains: [] },
+			filters: [],
+			total_rules: 0,
+			user_rules: []
+		};
+	}
+
+	let stRes = aghFetchJson('/status', null);
+	if (!stRes.ok) {
+		return {
+			installed: true,
+			configured,
+			running: !!stRes.auth_required,
+			dns_forwarded: dnsForwarded,
+			portal_bypassed: portalBypassed,
+			auth_required: !!stRes.auth_required,
+			ui_port: 3000,
+			dns_port: 5353,
+			protection_enabled: !!stRes.auth_required && dnsForwarded,
+			filtering_enabled: !!stRes.auth_required,
+			version: '',
+			stats: { num_dns_queries: 0, num_blocked_filtering: 0, blocked_pct: 0, avg_processing_time_ms: 0, top_blocked_domains: [] },
+			filters: [],
+			total_rules: 0,
+			user_rules: []
+		};
+	}
+
+	let st = stRes.data ?? {};
+	let statsRes = aghFetchJson('/stats', null);
+	let filtRes = aghFetchJson('/filtering/status', null);
+	let dnsInfoRes = aghFetchJson('/dns_info', null);
+	let stats = statsRes.ok ? (statsRes.data ?? {}) : {};
+	let filt = filtRes.ok ? (filtRes.data ?? {}) : {};
+	let dnsInfo = dnsInfoRes.ok ? (dnsInfoRes.data ?? {}) : {};
+
+	let upstreamDns = type(dnsInfo.upstream_dns) == 'array' ? dnsInfo.upstream_dns : [];
+	let dohActive = false;
+	let dotActive = false;
+	for (let u in upstreamDns) {
+		let s = lc(`${u}`);
+		if (substr(s, 0, 8) == 'https://' || substr(s, 0, 5) == 'h3://') dohActive = true;
+		else if (substr(s, 0, 6) == 'tls://' || substr(s, 0, 7) == 'quic://') dotActive = true;
+	}
+
+	let upstreamStats = [];
+	if (type(stats.top_upstreams_responses) == 'array') {
+		for (let i = 0; i < length(stats.top_upstreams_responses) && i < 6; i++) {
+			let obj = stats.top_upstreams_responses[i];
+			if (type(obj) != 'object') continue;
+			for (let srv in keys(obj)) {
+				if (srv == '127.0.0.1:53' || srv == '[::1]:53') continue;
+				push(upstreamStats, { server: srv, count: +obj[srv] || 0 });
+			}
+		}
+	}
+
+	let queries = +(stats.num_dns_queries ?? 0);
+	let blocked = +(stats.num_blocked_filtering ?? 0);
+	let pct = queries > 0 ? +(sprintf('%.1f', (blocked * 100.0) / queries)) : 0;
+	let avgMs = stats.avg_processing_time != null ? +(sprintf('%.1f', +stats.avg_processing_time * 1000.0)) : 0;
+
+	let topBlocked = [];
+	if (type(stats.top_blocked_domains) == 'array') {
+		for (let i = 0; i < length(stats.top_blocked_domains) && i < 10; i++) {
+			let obj = stats.top_blocked_domains[i];
+			if (type(obj) != 'object') continue;
+			for (let dom in keys(obj)) {
+				push(topBlocked, { domain: dom, count: +obj[dom] || 0 });
+			}
+		}
+	}
+
+	let filters = [];
+	let totalRules = 0;
+	if (type(filt.filters) == 'array') {
+		for (let f in filt.filters) {
+			let rc = +(f.rules_count ?? 0);
+			if (f.enabled) totalRules += rc;
+			push(filters, {
+				id: +f.id || 0,
+				name: f.name ?? '',
+				url: f.url ?? '',
+				enabled: !!f.enabled,
+				rules_count: rc,
+				last_updated: f.last_updated ?? ''
+			});
+		}
+	}
+
+	let userRules = type(filt.user_rules) == 'array' ? filt.user_rules : [];
+
+	return {
+		installed: true,
+		configured,
+		running: !!st.running,
+		dns_forwarded: dnsForwarded,
+		portal_bypassed: portalBypassed,
+		auth_required: false,
+		ui_port: +(st.http_port ?? 3000),
+		dns_port: +(st.dns_port ?? 5353),
+		protection_enabled: !!st.protection_enabled,
+		filtering_enabled: !!filt.enabled,
+		version: st.version ?? '',
+		doh_active: dohActive,
+		dot_active: dotActive,
+		upstream_dns: upstreamDns,
+		upstream_stats: upstreamStats,
+		stats: {
+			num_dns_queries: queries,
+			num_blocked_filtering: blocked,
+			blocked_pct: pct,
+			avg_processing_time_ms: avgMs,
+			top_blocked_domains: topBlocked
+		},
+		filters,
+		total_rules: totalRules,
+		user_rules: userRules
+	};
+}
+
+function callAghHelper(action) {
+	if (!access('/usr/libexec/pocket-ap-adguard'))
+		return { ok: false, error: 'AdGuard Home helper unavailable' };
+	let fd = popen(`/usr/libexec/pocket-ap-adguard ${action} 2>/dev/null`);
+	if (!fd) return { ok: false, error: 'Failed to run AdGuard Home helper' };
+	let raw = trim(fd.read('all') ?? '');
+	fd.close();
+	try { return json(raw); } catch (e) { return { ok: false, raw }; }
+}
+
+function toggleAgh(enabled) {
+	let res = callAghHelper(enabled ? 'enable' : 'disable');
+	if (enabled) {
+		aghFetchJson('/dns_config', { protection_enabled: true });
+	}
+	return { ok: !!res?.ok, error: res?.error ?? null, status: readAghStatus() };
+}
+
+function setAghUserRules(rules) {
 	let clean = [];
-	let seen = {};
-	for (let raw in domains) {
-		if (length(clean) >= MAX_ADBLOCK_DOMAINS) break;
-		let d = lc(trim(`${raw}`));
-		if (validDomain(d) && !seen[d]) {
-			seen[d] = true;
-			push(clean, d);
+	for (let raw in rules) {
+		if (length(clean) >= MAX_AGH_RULES) break;
+		let line = trim(`${raw}`);
+		if (!length(line) || length(line) > 300) continue;
+		// Allow AdGuard rule syntax (`||domain^`, `@@||domain^`, `! comment`) or plain domains -> auto-wrap plain domains
+		if (substr(line, 0, 1) == '!' || substr(line, 0, 2) == '||' || substr(line, 0, 2) == '@@' || index(line, '^') >= 0 || index(line, '/') >= 0) {
+			push(clean, line);
+		} else if (validDomain(lc(line))) {
+			push(clean, `||${lc(line)}^`);
 		}
 	}
+	let res = aghFetchJson('/filtering/set_rules', { rules: clean });
+	return { ok: !!res.ok, count: length(clean), rules: clean, auth_required: !!res.auth_required, status: readAghStatus() };
+}
 
-	writefile(ADBLOCK_FILE, join('\n', clean) + (length(clean) ? '\n' : ''));
-
-	if (enabled && length(clean) > 0) {
-		let lines = ['# Generated by Pocket-AP'];
-		for (let d in clean) {
-			push(lines, `address=/${d}/0.0.0.0`);
-			push(lines, `address=/${d}/::`);
-		}
-		writefile(confPath, join('\n', lines) + '\n');
-	} else if (access(confPath)) {
-		unlink(confPath);
-	}
-
-	let reload = popen('/etc/init.d/dnsmasq reload 2>&1');
-	let out = reload ? (reload.read('all') ?? '') : '';
-	if (reload) reload.close();
-
-	return { ok: true, enabled: !!enabled && length(clean) > 0, count: length(clean), domains: clean, conf_path: confPath, output: trim(out) };
+function refreshAghFilters() {
+	let res = aghFetchJson('/filtering/refresh', { whitelist: false });
+	return { ok: !!res.ok, updated: res.data?.updated ?? 0, auth_required: !!res.auth_required, status: readAghStatus() };
 }
 
 function readWifiProfiles() {
@@ -957,6 +1111,57 @@ function readRfStats() {
 	};
 }
 
+function readChannelSurvey(devArg) {
+	let device = replace(trim(`${devArg ?? ''}`), /[^A-Za-z0-9_.-]/g, '');
+	if (!length(device)) return { device: '', ts: time(), channels: [] };
+
+	let apsta = readApStaState();
+	let activeFreq = apsta?.interfaces?.[device]?.freq ?? null;
+	let channels = [];
+
+	if (nl80211Mod) {
+		try {
+			let list = nl80211Mod.request(
+				nl80211Mod.const.NL80211_CMD_GET_SURVEY,
+				nl80211Mod.const.NLM_F_DUMP,
+				{ dev: device }
+			);
+			if (type(list) == 'array') {
+				for (let item in list) {
+					let si = item?.survey_info;
+					if (!si || !si.frequency) continue;
+					let freq = +si.frequency;
+					let ch = freqToChannel(freq);
+					if (ch == null) continue;
+					let timeMs = si.time != null ? +si.time : 0;
+					let busyMs = si.busy != null ? +si.busy : 0;
+					let busyPct = timeMs > 0 ? +(sprintf('%.1f', (busyMs * 100.0) / timeMs)) : null;
+					if (busyPct != null) {
+						if (busyPct < 0) busyPct = 0;
+						if (busyPct > 100) busyPct = 100;
+					}
+					push(channels, {
+						channel: ch,
+						freq,
+						band: freqToBand(freq),
+						time_ms: timeMs,
+						busy_ms: busyMs,
+						rx_ms: si.time_rx != null ? +si.time_rx : 0,
+						tx_ms: si.time_tx != null ? +si.time_tx : 0,
+						busy_pct: busyPct,
+						noise_dbm: si.noise != null ? +si.noise : null,
+						is_dfs: (ch >= 52 && ch <= 144 && freq >= 5000 && freq < 5925),
+						in_use: (activeFreq != null && freq == +activeFreq)
+					});
+				}
+			}
+		} catch (e) {}
+	}
+
+	channels = sort(channels, (a, b) => a.freq - b.freq);
+	return { device, ts: time(), active_freq: activeFreq, channels };
+}
+
 // ---- Passive Top Destinations & App Bandwidth Tracking (conntrack + DNS) ----
 
 let destFlows = {};       // flowKey -> { up, down }
@@ -965,6 +1170,9 @@ let destLastUptime = 0;
 let ptrCache = {};        // ip -> { dns: string, at: epochSec }
 let dnsmasqIpCache = {};  // ip -> { dns: string, at: epochSec }
 let dnsmasqLogLastRead = 0;
+let aghIpCache = {};      // ip -> { dns: string, at: epochSec }
+let aghQueryLogLastRead = 0;
+let aghQueryLogOk = false;
 
 function ipv4ToU32(ip) {
 	let m = match(ip, /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/);
@@ -1279,6 +1487,45 @@ function refreshDnsmasqIpCache() {
 	}
 }
 
+function refreshAghIpCache() {
+	let now = time();
+	if ((now - aghQueryLogLastRead) < 3) return aghQueryLogOk;
+	aghQueryLogLastRead = now;
+
+	let res = aghFetchJson('/querylog?limit=250', null);
+	if (!res.ok || type(res.data?.data) != 'array') {
+		aghQueryLogOk = false;
+		return false;
+	}
+	aghQueryLogOk = true;
+
+	let rows = res.data.data;
+	// Querylog returns newest-first -> iterate oldest-to-newest so latest query wins
+	for (let i = length(rows) - 1; i >= 0; i--) {
+		let q = rows[i];
+		let qName = lc(trim(`${q?.question?.name ?? ''}`));
+		if (!length(qName) || index(qName, '.') < 0 || isIpLiteral(qName)) continue;
+		if (index(qName, 'in-addr.arpa') >= 0 || index(qName, 'ip6.arpa') >= 0) continue;
+		let answers = q?.answer;
+		if (type(answers) != 'array') continue;
+		for (let ans in answers) {
+			let t = ans?.type;
+			if (t != 'A' && t != 'AAAA') continue;
+			let ip = trim(`${ans?.value ?? ''}`);
+			if (!length(ip) || ip == '0.0.0.0' || ip == '::' || ip == '127.0.0.1') continue;
+			if (isIpLiteral(ip)) {
+				aghIpCache[ip] = { dns: qName, at: now };
+			}
+		}
+	}
+
+	// Expire entries older than 60 minutes
+	for (let k in keys(aghIpCache)) {
+		if ((now - aghIpCache[k].at) > 3600) delete aghIpCache[k];
+	}
+	return true;
+}
+
 function resolvePtrCached(ip, allowLookup) {
 	let now = time();
 	let cached = ptrCache[ip];
@@ -1409,6 +1656,7 @@ function readDestinations(args) {
 		}
 	}
 
+	let aghDnsActive = isDnsmasqForwardingToAgh() && refreshAghIpCache();
 	let dnsLogOn = isDnsLogEnabled();
 	if (dnsLogOn) refreshDnsmasqIpCache();
 
@@ -1441,8 +1689,12 @@ function readDestinations(args) {
 		let dnsName = '';
 		let dnsSource = 'none';
 
+		let ag = aghDnsActive ? aghIpCache[e.ip] : null;
 		let dm = dnsmasqIpCache[e.ip];
-		if (dm && length(dm.dns)) {
+		if (ag && length(ag.dns)) {
+			dnsName = ag.dns;
+			dnsSource = 'adguard';
+		} else if (dm && length(dm.dns)) {
 			dnsName = dm.dns;
 			dnsSource = 'dnsmasq';
 		} else if (!e.is_private) {
@@ -1481,6 +1733,7 @@ function readDestinations(args) {
 		ts: now,
 		uptime_sec: uptimeSec,
 		conntrack_acct: acctFlag,
+		agh_dns_active: aghDnsActive,
 		dns_log_enabled: dnsLogOn,
 		total_flows: totalFlows,
 		tracked_ips: length(filtered),
@@ -1574,6 +1827,13 @@ const methods = {
 	rf_stats: {
 		call: function() {
 			return readRfStats();
+		}
+	},
+
+	channel_survey: {
+		args: { device: '' },
+		call: function(request) {
+			return readChannelSurvey(request.args?.device ?? '');
 		}
 	},
 
@@ -1698,18 +1958,37 @@ const methods = {
 		}
 	},
 
-	adblock_get: {
+	agh_status: {
 		call: function() {
-			return readAdblockDomains();
+			return readAghStatus();
 		}
 	},
 
-	adblock_set: {
-		args: { enabled: true, domains: [] },
+	agh_toggle: {
+		args: { enabled: true },
 		call: function(request) {
-			let enabled = !!request.args.enabled;
-			let domains = type(request.args.domains) == 'array' ? request.args.domains : [];
-			return syncAdblockConf(enabled, domains);
+			return toggleAgh(!!request.args?.enabled);
+		}
+	},
+
+	agh_rules_set: {
+		args: { rules: [] },
+		call: function(request) {
+			let rules = type(request.args?.rules) == 'array' ? request.args.rules : [];
+			return setAghUserRules(rules);
+		}
+	},
+
+	agh_refresh: {
+		call: function() {
+			return refreshAghFilters();
+		}
+	},
+
+	agh_setup: {
+		call: function() {
+			let res = callAghHelper('setup');
+			return { ok: !!res?.ok, error: res?.error ?? null, status: readAghStatus() };
 		}
 	},
 

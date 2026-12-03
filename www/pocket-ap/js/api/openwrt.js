@@ -174,7 +174,7 @@ export async function fetchSnapshot() {
     uciSysRaw,
     rcServices,
     uciChangesRaw,
-    adblockCustom,
+    aghStatus,
     usbRaw,
     wifiProfilesRaw
   ] = await Promise.all([
@@ -194,7 +194,7 @@ export async function fetchSnapshot() {
     uciGet('system').catch(() => ({ values: {} })),
     ubusCall('rc', 'list').catch(() => ({})),
     uciChanges().catch(() => ({ changes: {} })),
-    ubusCall('pocket-ap', 'adblock_get').catch(() => null),
+    ubusCall('pocket-ap', 'agh_status').catch(() => null),
     ubusCall('luci', 'getUSBDevices').catch(() => ({ devices: [] })),
     ubusCall('pocket-ap', 'wifi_profiles_get').catch(() => ({ profiles: [] }))
   ]);
@@ -548,12 +548,10 @@ export async function fetchSnapshot() {
   const vpnActive = wgAnyUp || tsRunning || ovpnRunning;
   const vpnLabel = wgAnyUp ? 'WireGuard' : tsRunning ? 'Tailscale' : ovpnRunning ? 'OpenVPN' : 'VPN';
 
-  // ---- 5. Adblock & Firewall -----------------------------------------------
-  const adblockPkgRunning =
-    !!rcServices?.adblock?.running ||
-    !!rcServices?.['adblock-fast']?.running ||
-    !!rcServices?.adguardhome?.running;
-  const adblockActive = adblockPkgRunning || !!adblockCustom?.enabled;
+  // ---- 5. AdGuard Home & Firewall ------------------------------------------
+  const aghRunning = !!(aghStatus?.running || rcServices?.adguardhome?.running);
+  const aghPortalBypassed = !!aghStatus?.portal_bypassed;
+  const aghActive = !!(aghRunning && aghStatus?.dns_forwarded && aghStatus?.protection_enabled && !aghPortalBypassed);
 
   const fwRunning = rcServices?.firewall ? (rcServices.firewall.enabled !== false) : true;
   const fwForwardings = Object.entries(uciFw)
@@ -626,8 +624,6 @@ export async function fetchSnapshot() {
       wireguard: wgUciIfaces.length > 0,
       openvpn: !!rcServices?.openvpn,
       tailscale: !!rcServices?.tailscale,
-      adblock: !!rcServices?.adblock,
-      adblock_fast: !!rcServices?.['adblock-fast'],
       adguardhome: !!rcServices?.adguardhome
     },
     radios,
@@ -694,9 +690,26 @@ export async function fetchSnapshot() {
     portal: telemetry?.portal ?? { active: false, wwan_up: repeaterUp, online: false, portal_detected: false },
     hwSwitch: telemetry?.hw_switch ?? { supported: false, position: 'unknown', action: 'none', wg_iface: 'wg0', vpn_killswitch: false, invert: false, last: { at: 0, state: '', action: '', result: '' } },
     adblock: {
-      active: adblockActive,
-      pkgRunning: adblockPkgRunning,
-      custom: adblockCustom || { enabled: false, count: 0, domains: [] }
+      active: aghActive,
+      running: aghRunning,
+      portalBypassed: aghPortalBypassed,
+      agh: aghStatus || {
+        installed: !!rcServices?.adguardhome,
+        configured: false,
+        running: aghRunning,
+        dns_forwarded: false,
+        portal_bypassed: false,
+        auth_required: false,
+        ui_port: 3000,
+        dns_port: 5353,
+        protection_enabled: false,
+        filtering_enabled: false,
+        version: '',
+        stats: { num_dns_queries: 0, num_blocked_filtering: 0, blocked_pct: 0, avg_processing_time_ms: 0, top_blocked_domains: [] },
+        filters: [],
+        total_rules: 0,
+        user_rules: []
+      }
     },
     firewall: {
       active: fwRunning,
@@ -1236,10 +1249,22 @@ export async function deleteWireguardInterface(name) {
   await uciApply();
 }
 
-// ---- Adblock, Diagnostics, Realtime Stats & System -------------------------
+// ---- AdGuard Home, Diagnostics, Realtime Stats & System --------------------
 
-export function saveAdblock(enabled, domains) {
-  return ubusCall('pocket-ap', 'adblock_set', { enabled: !!enabled, domains });
+export function toggleAdguardHome(enabled) {
+  return ubusCall('pocket-ap', 'agh_toggle', { enabled: !!enabled });
+}
+
+export function saveAdguardRules(rules) {
+  return ubusCall('pocket-ap', 'agh_rules_set', { rules });
+}
+
+export function refreshAdguardFilters() {
+  return ubusCall('pocket-ap', 'agh_refresh', {});
+}
+
+export function setupAdguardHome() {
+  return ubusCall('pocket-ap', 'agh_setup', {});
 }
 
 export function runDiagnostic(action, target = '1.1.1.1') {
@@ -1252,6 +1277,242 @@ export function getRealtimeStats(mode = 'interface', device = 'br-lan') {
 
 export function getRfStats() {
   return ubusCall('pocket-ap', 'rf_stats', {});
+}
+
+export function getChannelSurvey(device) {
+  return ubusCall('pocket-ap', 'channel_survey', { device });
+}
+
+/**
+ * Conducts a multi-pass 15-second Channel Utilization Survey on one radio
+ * (repeated iwinfo.scan + nl80211 survey dumps over the survey window) to measure
+ * average busy %, peak burst %, noise floor, total dwell ms, and all nearby BSSIDs,
+ * then ranks the cleanest non-overlapping / non-DFS channel for Hotspot setup.
+ */
+export async function surveyRadioChannels(radio, { durationMs = 15000, onProgress = null, isCancelled = null } = {}) {
+  const targets = [...new Set([radio.activeIfname, radio.staIfname, radio.id].filter(Boolean))];
+  if (!targets.length) {
+    throw new Error(`${radio.bandLabel} (${radio.id}) has no active interface to survey.`);
+  }
+
+  const is5g = radio.band === '5';
+  const is6g = radio.band === '6';
+  const candidateList = is5g
+    ? [36, 40, 44, 48, 149, 153, 157, 161, 165]
+    : is6g
+      ? [1, 5, 9, 13, 17, 21]
+      : [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+  const preferredSet = new Set(is5g ? [36, 40, 44, 48, 149, 153, 157, 161, 165] : is6g ? candidateList : [1, 6, 11]);
+  const ownBssid = String(radio.bssid || '').toUpperCase();
+  const liveCh = Number(radio.liveChannel);
+
+  // Per-channel running accumulators across the 15s survey window
+  const acc = new Map();
+  for (const ch of candidateList) {
+    acc.set(ch, {
+      freq: null,
+      totalTimeMs: 0,
+      totalBusyMs: 0,
+      passBusySamples: [],
+      noiseSamples: []
+    });
+  }
+  const seenAps = new Map(); // BSSID -> { bssid, ssid, channel, signal }
+
+  let device = null;
+  let lastErr = null;
+  let pass = 0;
+  const startMs = Date.now();
+
+  const buildSnapshot = (elapsedMs, done = false) => {
+    const neighborAps = [...seenAps.values()];
+    const channels = candidateList.map((ch) => {
+      const a = acc.get(ch);
+      const avgBusy = a.totalTimeMs > 0
+        ? Number(Math.min(100, Math.max(0, (a.totalBusyMs * 100) / a.totalTimeMs)).toFixed(1))
+        : (a.passBusySamples.length
+          ? Number((a.passBusySamples.reduce((x, y) => x + y, 0) / a.passBusySamples.length).toFixed(1))
+          : null);
+      const peakBusy = a.passBusySamples.length
+        ? Number(Math.min(100, Math.max(...a.passBusySamples)).toFixed(1))
+        : avgBusy;
+      const noiseDbm = a.noiseSamples.length
+        ? Math.round(a.noiseSamples.reduce((x, y) => x + y, 0) / a.noiseSamples.length)
+        : null;
+
+      const coAps = neighborAps.filter((ap) => ap.channel === ch);
+      const overlapAps = (!is5g && !is6g)
+        ? neighborAps.filter((ap) => {
+            const diff = Math.abs(ap.channel - ch);
+            return diff > 0 && diff <= 2;
+          })
+        : [];
+      const strongestDbm = coAps.length
+        ? Math.max(...coAps.map((ap) => ap.signal))
+        : null;
+
+      // Combined congestion score (0 = empty, 100 = saturated): weighs avg busy + burst peak + neighbors
+      const apPenalty = coAps.length * 4 + overlapAps.length * 2.5 + (strongestDbm != null && strongestDbm > -78 ? (strongestDbm + 78) * 0.55 : 0);
+      const rawScore = avgBusy != null
+        ? (avgBusy * 0.65) + ((peakBusy ?? avgBusy) * 0.20) + Math.min(30, apPenalty * 0.55)
+        : Math.min(100, apPenalty * 1.4);
+      const score = Math.round(Math.min(100, Math.max(0, rawScore)));
+
+      return {
+        channel: ch,
+        freq: a.freq,
+        busyPct: avgBusy,
+        peakBusyPct: peakBusy,
+        dwellMs: Math.round(a.totalTimeMs),
+        noiseDbm,
+        apCount: coAps.length,
+        overlapCount: overlapAps.length,
+        strongestDbm,
+        score,
+        preferred: preferredSet.has(ch),
+        isDfs: isDfsChannel(ch),
+        isCurrent: Number.isFinite(liveCh) && liveCh === ch
+      };
+    });
+
+    const ranked = channels
+      .filter((c) => c.preferred && !c.isDfs)
+      .sort((a, b) => (a.score - b.score) || ((a.busyPct ?? 99) - (b.busyPct ?? 99)) || (a.apCount - b.apCount));
+    const recommended = ranked[0] || channels[0] || null;
+
+    return {
+      radioId: radio.id,
+      band: radio.band,
+      bandLabel: radio.bandLabel,
+      bandShort: radio.bandShort,
+      device: device || targets[0],
+      scannedAt: Date.now(),
+      durationSec: Math.max(1, Math.round(elapsedMs / 1000)),
+      passes: pass,
+      complete: done,
+      totalAps: neighborAps.length,
+      channels,
+      recommended,
+      staLockedChannel: (radio.sharedApSta && radio.staOnRadio?.channel) ? Number(radio.staOnRadio.channel) : null
+    };
+  };
+
+  const runOnePass = async () => {
+    let scanResults = [];
+    let preSurvey = null;
+    let postSurvey = null;
+
+    if (!device) {
+      for (const dev of targets) {
+        try {
+          preSurvey = await getChannelSurvey(dev).catch(() => null);
+          const scanRes = await ubusCall('iwinfo', 'scan', { device: dev });
+          scanResults = Array.isArray(scanRes?.results) ? scanRes.results : [];
+          postSurvey = await getChannelSurvey(dev).catch(() => null);
+          device = dev;
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (!device) {
+        throw lastErr || new Error(`Could not survey ${radio.bandLabel} (${radio.id}). Ensure radio is powered on.`);
+      }
+    } else {
+      preSurvey = await getChannelSurvey(device).catch(() => null);
+      const scanRes = await ubusCall('iwinfo', 'scan', { device });
+      scanResults = Array.isArray(scanRes?.results) ? scanRes.results : [];
+      postSurvey = await getChannelSurvey(device).catch(() => null);
+    }
+
+    pass++;
+
+    // Merge newly observed BSSIDs across passes (retaining strongest signal)
+    for (const ap of scanResults) {
+      const ch = Number(ap?.channel);
+      if (!Number.isFinite(ch) || ch <= 0) continue;
+      if (is5g && ch < 36) continue;
+      if (is6g && !(ap.band === 6 || ap.mhz >= 5925)) continue;
+      if (!is5g && !is6g && !(ch >= 1 && ch <= 14 && (!ap.mhz || ap.mhz < 3000))) continue;
+      const bssid = String(ap.bssid || '').toUpperCase();
+      if (ownBssid && bssid === ownBssid) continue;
+      const key = bssid || `${ch}:${ap.ssid || ''}`;
+      const sig = Number(ap.signal ?? -95);
+      const prev = seenAps.get(key);
+      if (!prev || sig > prev.signal) {
+        seenAps.set(key, { bssid, ssid: ap.ssid || '', channel: ch, signal: sig });
+      }
+    }
+
+    // Accumulate per-channel survey dwell & busy counters
+    const preByCh = new Map();
+    for (const s of (preSurvey?.channels ?? [])) preByCh.set(Number(s.channel), s);
+    const postByCh = new Map();
+    for (const s of (postSurvey?.channels ?? [])) postByCh.set(Number(s.channel), s);
+
+    for (const ch of candidateList) {
+      const a = acc.get(ch);
+      const post = postByCh.get(ch);
+      const pre = preByCh.get(ch);
+      if (!post) continue;
+      if (post.freq) a.freq = post.freq;
+      if (post.noise_dbm != null) a.noiseSamples.push(Number(post.noise_dbm));
+
+      let passTime = 0;
+      let passBusy = 0;
+      // Active in-use channel (or accumulating driver with large time_ms): use exact delta
+      if ((post.in_use || post.time_ms > 500) && pre && post.time_ms > pre.time_ms && post.busy_ms >= pre.busy_ms) {
+        passTime = post.time_ms - pre.time_ms;
+        passBusy = post.busy_ms - pre.busy_ms;
+      } else if (post.time_ms > 0) {
+        // Per-scan reset driver (e.g. MediaTek mt76 off-channel ~115 ms dwell): use fresh sample directly
+        passTime = post.time_ms;
+        passBusy = Math.min(post.time_ms, Math.max(0, post.busy_ms || 0));
+      }
+
+      if (passTime > 0) {
+        a.totalTimeMs += passTime;
+        a.totalBusyMs += passBusy;
+        a.passBusySamples.push(Math.min(100, Math.max(0, (passBusy * 100) / passTime)));
+      }
+    }
+  };
+
+  // Run multi-pass survey over the 15-second window with live progress updates
+  while (true) {
+    if (isCancelled?.()) break;
+    await runOnePass();
+    const elapsed = Date.now() - startMs;
+    const done = elapsed >= durationMs || !!isCancelled?.();
+    if (onProgress) {
+      onProgress(buildSnapshot(elapsed, done), {
+        pass,
+        elapsedMs: elapsed,
+        remainingSec: Math.max(0, Math.ceil((durationMs - elapsed) / 1000)),
+        progressPct: Math.min(100, Math.round((elapsed / durationMs) * 100))
+      });
+    }
+    if (done) break;
+
+    // Brief ~1.2s breather between passes (keeps active Wi-Fi responsive & ticks countdown smoothly)
+    const pauseUntil = Math.min(startMs + durationMs, Date.now() + 1200);
+    while (Date.now() < pauseUntil) {
+      if (isCancelled?.()) break;
+      await new Promise((r) => setTimeout(r, 250));
+      const el2 = Date.now() - startMs;
+      if (onProgress) {
+        onProgress(null, {
+          pass,
+          elapsedMs: el2,
+          remainingSec: Math.max(0, Math.ceil((durationMs - el2) / 1000)),
+          progressPct: Math.min(100, Math.round((el2 / durationMs) * 100))
+        });
+      }
+    }
+    if (Date.now() - startMs >= durationMs || isCancelled?.()) break;
+  }
+
+  return buildSnapshot(Date.now() - startMs, true);
 }
 
 export function getDestinations(limit = 10, includeLocal = false) {
