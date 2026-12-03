@@ -440,6 +440,16 @@ function readWifiProfiles() {
 	return { profiles: [] };
 }
 
+function normalizeUnicastMac(raw) {
+	let s = uc(replace(trim(`${raw ?? ''}`), /-/g, ':'));
+	if (!length(s)) return '';
+	if (!match(s, /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/)) return '';
+	if (s == '00:00:00:00:00:00' || s == 'FF:FF:FF:FF:FF:FF') return '';
+	let first = hex(substr(s, 0, 2));
+	if ((first & 1) != 0) return '';
+	return s;
+}
+
 function saveWifiProfiles(profiles) {
 	ensurePersistDir();
 	let clean = [];
@@ -463,6 +473,7 @@ function saveWifiProfiles(profiles) {
 			key: `${p.key ?? ''}`,
 			locked: !!p.locked,
 			bssid: trim(`${p.bssid ?? ''}`),
+			macaddr: normalizeUnicastMac(p.macaddr),
 			savedAt: +p.savedAt || 0
 		});
 	}
@@ -1806,11 +1817,114 @@ function callApStaSync(args) {
 	}
 }
 
+function getClientSurveyPid() {
+	let raw = trim(readfile('/tmp/pocket-ap/client-survey.pid') ?? '');
+	if (!match(raw, /^[0-9]+$/)) return null;
+	let cmd = readfile(`/proc/${raw}/cmdline`) ?? '';
+	if (index(cmd, 'pocket-ap-client-survey') >= 0) return +raw;
+	return null;
+}
+
+function readClientSurveyStatus() {
+	let available = !!access('/usr/libexec/pocket-ap-client-survey') && !!access('/usr/lib/ucode/socket.so');
+	let pid = getClientSurveyPid();
+	let alive = pid != null;
+	let data = null;
+	let raw = readfile('/tmp/pocket-ap/client-survey.json');
+	if (raw) {
+		try { data = json(raw); } catch (e) {}
+	}
+	if (!data || type(data) != 'object') {
+		return {
+			available,
+			running: alive,
+			mode: 'single',
+			bands: [],
+			band_meta: [],
+			started_at: 0,
+			updated_at: 0,
+			duration_sec: 15,
+			elapsed_sec: 0,
+			remaining_sec: 0,
+			open_networks: [],
+			clients: [],
+			error: ''
+		};
+	}
+	data.available = available;
+	data.running = alive;
+	if (!alive) data.remaining_sec = 0;
+	return data;
+}
+
+function stopClientSurvey() {
+	let pid = getClientSurveyPid();
+	if (pid != null) {
+		system(`kill -TERM ${pid} 2>/dev/null`);
+		for (let i = 0; i < 10; i++) {
+			if (getClientSurveyPid() == null) break;
+			system('sleep 0.15');
+		}
+		if (getClientSurveyPid() != null) {
+			system(`kill -KILL ${pid} 2>/dev/null`);
+		}
+	}
+	let fd = popen('iw dev 2>/dev/null');
+	let iwOut = fd ? (fd.read('all') ?? '') : '';
+	if (fd) fd.close();
+	for (let line in split(iwOut, '\n')) {
+		let m = match(line, /Interface[ \t]+(pksurvey[0-9]+)/);
+		if (m) {
+			system(`ip link set ${m[1]} down 2>/dev/null; iw dev ${m[1]} del 2>/dev/null`);
+		}
+	}
+	unlink('/tmp/pocket-ap/client-survey.pid');
+	return readClientSurveyStatus();
+}
+
+function startClientSurvey(args) {
+	if (!access('/usr/libexec/pocket-ap-client-survey') || !access('/usr/lib/ucode/socket.so')) {
+		return { ok: false, error: 'Client survey requires ucode-mod-socket and /usr/libexec/pocket-ap-client-survey.' };
+	}
+	stopClientSurvey();
+
+	let bands = [];
+	if (type(args?.bands) == 'array') {
+		for (let b in args.bands) {
+			let clean = trim(`${b ?? ''}`);
+			if (match(clean, /^radio[0-9]+$/)) push(bands, clean);
+		}
+	}
+	let mode = (args?.mode == 'continuous') ? 'continuous' : 'single';
+	let duration = +(args?.duration ?? 15);
+	if (duration < 5) duration = 5;
+	if (duration > 60) duration = 60;
+
+	let bandFlag = length(bands) ? `--bands ${join(',', bands)}` : '';
+	let cmd = `/usr/libexec/pocket-ap-client-survey ${bandFlag} --mode ${mode} --duration ${duration} </dev/null >/dev/null 2>&1 &`;
+	system(cmd);
+
+	for (let i = 0; i < 8; i++) {
+		if (getClientSurveyPid() != null) break;
+		system('sleep 0.1');
+	}
+	let st = readClientSurveyStatus();
+	st.ok = true;
+	return st;
+}
+
+function clearClientSurvey() {
+	if (getClientSurveyPid() == null) {
+		unlink('/tmp/pocket-ap/client-survey.json');
+	}
+	return readClientSurveyStatus();
+}
+
 const methods = {
 	telemetry: {
 		call: function() {
 			return {
-				version: '0.2.6',
+				version: '0.2.7',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -1819,7 +1933,8 @@ const methods = {
 				landing: getLandingMode(),
 				portal: callPortalHelper('status'),
 				hw_switch: readSwitchState(),
-				apsta: readApStaState()
+				apsta: readApStaState(),
+				client_survey_running: getClientSurveyPid() != null
 			};
 		}
 	},
@@ -2003,6 +2118,31 @@ const methods = {
 		call: function(request) {
 			let profiles = type(request.args.profiles) == 'array' ? request.args.profiles : [];
 			return saveWifiProfiles(profiles);
+		}
+	},
+
+	client_survey_status: {
+		call: function() {
+			return readClientSurveyStatus();
+		}
+	},
+
+	client_survey_start: {
+		args: { bands: [], mode: 'single', duration: 15 },
+		call: function(request) {
+			return startClientSurvey(request.args ?? {});
+		}
+	},
+
+	client_survey_stop: {
+		call: function() {
+			return stopClientSurvey();
+		}
+	},
+
+	client_survey_clear: {
+		call: function() {
+			return clearClientSurvey();
 		}
 	},
 

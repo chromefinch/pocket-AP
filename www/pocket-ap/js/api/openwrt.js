@@ -60,6 +60,27 @@ function validMac(mac) {
   return /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/i.test(String(mac || '').trim());
 }
 
+/**
+ * Normalize & validate an optional unicast MAC address (accepts `:` or `-` separators).
+ * Returns '' for blank input (meaning factory MAC), or uppercase `XX:XX:XX:XX:XX:XX`.
+ * Throws a user-friendly Error for malformed, all-zero, broadcast, or multicast MACs.
+ */
+export function normalizeUnicastMac(mac) {
+  const raw = String(mac || '').trim().replace(/-/g, ':').toUpperCase();
+  if (!raw) return '';
+  if (!validMac(raw)) {
+    throw new Error('MAC address must be in XX:XX:XX:XX:XX:XX format.');
+  }
+  if (raw === '00:00:00:00:00:00' || raw === 'FF:FF:FF:FF:FF:FF') {
+    throw new Error('MAC address cannot be all zeros or broadcast (FF:FF:FF:FF:FF:FF).');
+  }
+  const firstOctet = parseInt(raw.slice(0, 2), 16);
+  if ((firstOctet & 1) !== 0) {
+    throw new Error('MAC address must be unicast (the first hex byte must be even, e.g. 02:..., not multicast).');
+  }
+  return raw;
+}
+
 // ---- AP+STA Same-Radio Concurrency Helpers ---------------------------------
 
 export function isDfsChannel(ch) {
@@ -395,6 +416,8 @@ export async function fetchSnapshot() {
   const staChannel = staApstaIw?.channel ?? liveSta?.iwinfo?.channel ?? null;
   const staWidthMhz = staApstaIw?.width_mhz ?? (liveSta?.iwinfo?.htmode ? htmodeWidthMhz(liveSta.iwinfo.htmode) : null);
   const otherRadios = radios.filter((r) => r.id !== staDeviceId);
+  const staLiveMac = (staIfname && netDevs?.[staIfname]?.mac) ? String(netDevs[staIfname].mac).toUpperCase() : '';
+  const staCustomMac = String(primaryStaCfg?.macaddr || uciNet.wwan?.macaddr || '').trim().toUpperCase();
   const staStatus = {
     configured: !!primaryStaCfg,
     sectionId: primaryStaCfg?.id || null,
@@ -407,6 +430,8 @@ export async function fetchSnapshot() {
     disabled: primaryStaCfg ? isTruthy(primaryStaCfg.disabled) : true,
     associated: !!(liveSta && liveSta.ifname && (staApstaIw?.carrier || liveSta.iwinfo?.bssid || liveSta.iwinfo?.ssid)),
     ifname: staIfname,
+    liveMac: staLiveMac,
+    customMac: staCustomMac,
     signal: liveSta?.iwinfo?.signal ?? 0,
     channel: staChannel,
     widthMhz: staWidthMhz,
@@ -561,8 +586,8 @@ export async function fetchSnapshot() {
   const vpnKillSwitch = !!lanToWanFwd && (lanToWanFwd.enabled === '0' || lanToWanFwd.enabled === 0);
 
   const rebindProtection = dnsmasqSec?.[1]?.rebind_protection !== '0';
-  const wanMacaddr = uciNet.wan?.macaddr || '';
-  const wwanMacaddr = uciNet.wwan?.macaddr || '';
+  const wanMacaddr = String(uciNet.wan?.macaddr || '').trim().toUpperCase();
+  const wwanMacaddr = staCustomMac;
 
   // ---- 6. System & Telemetry -----------------------------------------------
   const mem = sysinfo?.memory ?? {};
@@ -689,6 +714,7 @@ export async function fetchSnapshot() {
     landing: telemetry?.landing ?? { mode: 'luci', luci_url: '/cgi-bin/luci/', pocket_ap_url: '/pocket-ap/' },
     portal: telemetry?.portal ?? { active: false, wwan_up: repeaterUp, online: false, portal_detected: false },
     hwSwitch: telemetry?.hw_switch ?? { supported: false, position: 'unknown', action: 'none', wg_iface: 'wg0', vpn_killswitch: false, invert: false, last: { at: 0, state: '', action: '', result: '' } },
+    clientSurveyRunning: !!telemetry?.client_survey_running,
     adblock: {
       active: aghActive,
       running: aghRunning,
@@ -957,12 +983,16 @@ export async function scanWifiNetworks(radios) {
  * Join an upstream Wi-Fi network as a routed travel repeater (`wwan` DHCP client).
  * Automatically aligns channel, htmode (channel width), and country code when
  * sharing the radio with an active Hotspot AP so single-channel AP+STA stays stable!
+ * Supports optional custom/generated client MAC (`options.macaddr` or `network.macaddr`)
+ * applied directly to UCI `wireless.<sta>.macaddr` so 802.11 auth/assoc & DHCP use it.
  */
-export async function joinWifiRepeater(network, key) {
+export async function joinWifiRepeater(network, key, options = {}) {
   if (network.locked) {
     const err = validateWifiKey(network.encryption, key);
     if (err) throw new Error(err);
   }
+  const rawMac = options.macaddr !== undefined ? options.macaddr : (network.macaddr || '');
+  const cleanMac = normalizeUnicastMac(rawMac);
 
   const [netUciRaw, wUciRaw, liveWireless] = await Promise.all([
     uciGet('network').catch(() => ({ values: {} })),
@@ -976,6 +1006,10 @@ export async function joinWifiRepeater(network, key) {
     await uciAdd('network', 'interface', 'wwan', { proto: 'dhcp' });
   } else {
     await uciSet('network', 'wwan', { proto: 'dhcp' });
+  }
+  // Keep `wireless.<sta>.macaddr` as the single source of truth for the STA radio MAC
+  if (netUci.wwan?.macaddr) {
+    await uciDelete('network', 'wwan', 'macaddr').catch(() => {});
   }
 
   const devCfg = wUci[network.radioId] || {};
@@ -1033,8 +1067,17 @@ export async function joinWifiRepeater(network, key) {
     encryption: network.locked ? network.encryption : 'none',
     key: network.locked ? key : ''
   };
-  if (existingSta) await uciSet('wireless', existingSta, staCfg);
-  else await uciAdd('wireless', 'wifi-iface', 'pocket_wwan_sta', staCfg);
+  if (cleanMac) {
+    staCfg.macaddr = cleanMac.toLowerCase();
+  }
+  if (existingSta) {
+    await uciSet('wireless', existingSta, staCfg);
+    if (!cleanMac && wUci[existingSta]?.macaddr) {
+      await uciDelete('wireless', existingSta, 'macaddr').catch(() => {});
+    }
+  } else {
+    await uciAdd('wireless', 'wifi-iface', 'pocket_wwan_sta', staCfg);
+  }
 
   // Wire `wwan` into the masqueraded `wan` firewall zone
   const fwUci = (await uciGet('firewall'))?.values ?? {};
@@ -1059,7 +1102,8 @@ export async function joinWifiRepeater(network, key) {
     adjustedChannel,
     adjustedHtmode,
     inheritedCountry,
-    isDfs: isDfsChannel(network.channel)
+    isDfs: isDfsChannel(network.channel),
+    macaddr: cleanMac
   };
 }
 
@@ -1559,6 +1603,24 @@ export function saveWifiProfiles(profiles) {
   return ubusCall('pocket-ap', 'wifi_profiles_save', { profiles });
 }
 
+// ---- Passive Open-Network Client Survey ------------------------------------
+
+export function fetchClientSurveyStatus() {
+  return ubusCall('pocket-ap', 'client_survey_status', {});
+}
+
+export function startClientSurvey({ bands = [], mode = 'single', duration = 15 } = {}) {
+  return ubusCall('pocket-ap', 'client_survey_start', { bands, mode, duration });
+}
+
+export function stopClientSurvey() {
+  return ubusCall('pocket-ap', 'client_survey_stop', {});
+}
+
+export function clearClientSurvey() {
+  return ubusCall('pocket-ap', 'client_survey_clear', {});
+}
+
 export function setLandingMode(mode) {
   return ubusCall('pocket-ap', 'landing_set', { mode });
 }
@@ -1591,20 +1653,42 @@ export async function setDnsRebindProtection(dnsmasqId, enabled) {
 }
 
 export async function cloneMacAddress(ifaceName, mac) {
-  const clean = String(mac || '').trim().toUpperCase();
-  if (clean && !/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(clean)) {
-    throw new Error('MAC address must be in XX:XX:XX:XX:XX:XX format.');
-  }
+  const clean = normalizeUnicastMac(mac);
   const target = ifaceName === 'wwan' ? 'wwan' : 'wan';
-  const netUci = (await uciGet('network'))?.values ?? {};
+  const [netUciRaw, wUciRaw] = await Promise.all([
+    uciGet('network').catch(() => ({ values: {} })),
+    target === 'wwan' ? uciGet('wireless').catch(() => ({ values: {} })) : Promise.resolve({ values: {} })
+  ]);
+  const netUci = netUciRaw?.values ?? {};
+  const wUci = wUciRaw?.values ?? {};
+
   if (!netUci[target]) {
     await uciAdd('network', 'interface', target, { proto: 'dhcp' });
   }
-  if (clean) {
-    await uciSet('network', target, { macaddr: clean });
+
+  if (target === 'wwan') {
+    const staEntry = Object.entries(wUci).find(([, s]) => s && s['.type'] === 'wifi-iface' && s.mode === 'sta');
+    if (staEntry) {
+      const [staId] = staEntry;
+      if (clean) {
+        await uciSet('wireless', staId, { macaddr: clean.toLowerCase() });
+      } else {
+        await uciDelete('wireless', staId, 'macaddr').catch(() => {});
+      }
+      if (netUci.wwan?.macaddr) {
+        await uciDelete('network', 'wwan', 'macaddr').catch(() => {});
+      }
+    } else if (clean) {
+      await uciSet('network', 'wwan', { macaddr: clean.toLowerCase() });
+    } else {
+      await uciDelete('network', 'wwan', 'macaddr').catch(() => {});
+    }
+  } else if (clean) {
+    await uciSet('network', target, { macaddr: clean.toLowerCase() });
   } else {
     await uciDelete('network', target, 'macaddr').catch(() => {});
   }
+
   await uciApplyRollback(95);
 }
 

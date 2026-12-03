@@ -1306,6 +1306,106 @@ tbody tr:hover { background: var(--surface-alt); }
   border: 1px solid var(--border);
   font-size: 0.78rem;
 }
+
+/* Client Survey View */
+.cs-band-card {
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-alt);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.cs-band-card:hover {
+  border-color: var(--border-strong);
+}
+.cs-band-card.selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface));
+  box-shadow: 0 0 0 1px var(--accent-soft);
+}
+.cs-controls-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.cs-seg {
+  display: inline-flex;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--surface-alt);
+}
+.cs-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  padding: 6px 12px;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.cs-seg-btn:hover:not(:disabled) {
+  color: var(--text);
+}
+.cs-seg-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+.cs-seg-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.cs-net-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.cs-net-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.cs-net-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.cs-net-pill.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.cs-th-btn {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+.cs-th-btn:hover {
+  color: var(--accent);
+}
 .ch-bar-fill {
   width: 100%;
   border-radius: 3px 3px 0 0;

@@ -1,0 +1,980 @@
+#!/usr/bin/ucode
+// Pocket-AP Passive Open-Network Client Survey Worker
+// Creates temporary monitor VIF(s) on selected band(s), passively reads 802.11
+// Radiotap + MAC headers via AF_PACKET SOCK_RAW (zero injection, zero payload
+// capture), and writes live open-network client telemetry to JSON.
+
+import * as fs from 'fs';
+import * as sock from 'socket';
+import * as ubus from 'ubus';
+import * as uci from 'uci';
+
+const STATE_DIR = '/tmp/pocket-ap';
+const STATE_FILE = `${STATE_DIR}/client-survey.json`;
+const STATE_TMP = `${STATE_DIR}/client-survey.json.tmp`;
+const PID_FILE = `${STATE_DIR}/client-survey.pid`;
+const MAX_CLIENTS = 250;
+const MAX_OPEN_BSS = 120;
+const CONTINUOUS_MAX_SEC = 900; // 15-minute safety cap
+
+// Default non-DFS channels for idle-radio hopping
+const CHANS_24 = [1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10];
+const CHANS_5  = [36, 40, 44, 48, 149, 153, 157, 161, 165];
+
+let stopRequested = false;
+let createdMonIfaces = [];
+let openSockets = [];
+
+function runCmd(cmd) {
+	let p = fs.popen(cmd, 'r');
+	if (!p) return '';
+	let out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function ensureDir() {
+	let st = fs.stat(STATE_DIR);
+	if (!st) fs.mkdir(STATE_DIR, 0o755);
+}
+
+function writeJsonAtomic(obj) {
+	ensureDir();
+	let f = fs.open(STATE_TMP, 'w', 0o600);
+	if (!f) return;
+	f.write(sprintf('%J\n', obj));
+	f.close();
+	fs.rename(STATE_TMP, STATE_FILE);
+}
+
+function cleanupMonitors() {
+	for (let s in openSockets) {
+		try { s.close(); } catch (e) {}
+	}
+	openSockets = [];
+	for (let ifname in createdMonIfaces) {
+		runCmd(`ip link set ${ifname} down 2>/dev/null; iw dev ${ifname} del 2>/dev/null`);
+	}
+	createdMonIfaces = [];
+	// Sweep any orphaned pksurvey* VIFs
+	let iwOut = runCmd('iw dev 2>/dev/null');
+	for (let line in split(iwOut, '\n')) {
+		let m = match(line, /Interface[ \t]+(pksurvey[0-9]+)/);
+		if (m) {
+			runCmd(`ip link set ${m[1]} down 2>/dev/null; iw dev ${m[1]} del 2>/dev/null`);
+		}
+	}
+}
+
+signal('SIGTERM', () => { stopRequested = true; });
+signal('SIGINT',  () => { stopRequested = true; });
+
+function macAt(buf, off) {
+	return sprintf('%02X:%02X:%02X:%02X:%02X:%02X',
+		ord(buf, off), ord(buf, off + 1), ord(buf, off + 2),
+		ord(buf, off + 3), ord(buf, off + 4), ord(buf, off + 5));
+}
+
+function freqToChannel(freq) {
+	if (!freq || freq < 2400) return 0;
+	if (freq == 2484) return 14;
+	if (freq >= 2412 && freq <= 2472) return (freq - 2407) / 5;
+	if (freq >= 5000 && freq <= 5900) return (freq - 5000) / 5;
+	if (freq >= 5955 && freq <= 7115) return (freq - 5950) / 5;
+	return 0;
+}
+
+function channelToFreq(ch) {
+	if (!ch || ch <= 0) return 0;
+	if (ch == 14) return 2484;
+	if (ch >= 1 && ch <= 13) return 2407 + ch * 5;
+	if (ch >= 32 && ch <= 177) return 5000 + ch * 5;
+	return 0;
+}
+
+function freqToBand(freq) {
+	if (freq >= 5900) return '6';
+	if (freq >= 4900) return '5';
+	if (freq >= 2400) return '24';
+	return '';
+}
+
+function alignUp(off, align) {
+	let rem = off % align;
+	return rem ? (off + align - rem) : off;
+}
+
+// Parse Radiotap header for RX frequency/channel and signed dBm antenna signal
+function parseRadiotap(buf) {
+	let len = length(buf);
+	if (len < 8 || ord(buf, 0) != 0) return null;
+	let rtLen = ord(buf, 2) | (ord(buf, 3) << 8);
+	if (rtLen < 8 || rtLen > len) return null;
+
+	// First present bitmask at offset 4; skip any extended bitmask words (bit 31 set)
+	let p0 = ord(buf, 4) | (ord(buf, 5) << 8) | (ord(buf, 6) << 16) | (ord(buf, 7) << 24);
+	let off = 8;
+	let curP = p0;
+	while ((curP & 0x80000000) != 0 && off + 4 <= rtLen) {
+		curP = ord(buf, off) | (ord(buf, off + 1) << 8) | (ord(buf, off + 2) << 16) | (ord(buf, off + 3) << 24);
+		off += 4;
+	}
+
+	let freq = 0;
+	let signal = null;
+
+	if (p0 & (1 << 0)) { off = alignUp(off, 8) + 8; }      // TSFT
+	if (p0 & (1 << 1)) { off += 1; }                        // Flags
+	if (p0 & (1 << 2)) { off += 1; }                        // Rate
+	if (p0 & (1 << 3)) {                                    // Channel (2B freq + 2B flags)
+		off = alignUp(off, 2);
+		if (off + 4 <= rtLen) freq = ord(buf, off) | (ord(buf, off + 1) << 8);
+		off += 4;
+	}
+	if (p0 & (1 << 4)) { off = alignUp(off, 2) + 2; }      // FHSS
+	if (p0 & (1 << 5)) {                                    // dBm Antenna Signal (int8)
+		if (off + 1 <= rtLen) {
+			let v = ord(buf, off);
+			signal = v >= 128 ? (v - 256) : v;
+		}
+		off += 1;
+	}
+
+	return { rtLen, freq, channel: freqToChannel(freq), signal };
+}
+
+// Parse RSN IE (tag 48) to distinguish OWE-only (Enhanced Open, AKM 00:0F:AC:12) from WPA2/WPA3
+function parseRsnIsOweOnly(buf, valOff, tlen) {
+	// RSN IE body: Version(2) + GroupCipher(4) + PairwiseCount(2) + Pairwise(4*P) + AKMCount(2) + AKM(4*A)
+	if (tlen < 8) return false;
+	let end = valOff + tlen;
+	let off = valOff + 6; // skip version + group cipher
+	if (off + 2 > end) return false;
+	let pCount = ord(buf, off) | (ord(buf, off + 1) << 8);
+	off += 2 + pCount * 4;
+	if (off + 2 > end) return false;
+	let aCount = ord(buf, off) | (ord(buf, off + 1) << 8);
+	off += 2;
+	if (aCount <= 0 || off + aCount * 4 > end) return false;
+	for (let i = 0; i < aCount; i++) {
+		let o0 = ord(buf, off + i * 4);
+		let o1 = ord(buf, off + i * 4 + 1);
+		let o2 = ord(buf, off + i * 4 + 2);
+		let o3 = ord(buf, off + i * 4 + 3);
+		// IEEE 802.11 OWE AKM suite: 00-0F-AC-18 (0x12)
+		if (!(o0 == 0x00 && o1 == 0x0f && o2 == 0xac && o3 == 0x12)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function cleanSsidBytes(raw) {
+	let clean = '';
+	for (let i = 0; i < length(raw); i++) {
+		let c = ord(raw, i);
+		if (c >= 32 && c <= 126) clean += chr(c);
+	}
+	return clean;
+}
+
+// Parse Beacon / Probe Response IEs for SSID, DS channel, RSN/WPA/OWE, and OWE Transition IE
+function parseMgmtIEs(buf, startOff) {
+	let len = length(buf);
+	let off = startOff;
+	let ssid = '';
+	let dsCh = 0;
+	let hasRsn = false;
+	let rsnOweOnly = false;
+	let hasWpa1 = false;
+	let owePeerBssid = '';
+	let owePeerSsid = '';
+
+	while (off + 2 <= len) {
+		let tag = ord(buf, off);
+		let tlen = ord(buf, off + 1);
+		if (off + 2 + tlen > len) break;
+		if (tag == 0) {
+			ssid = cleanSsidBytes(substr(buf, off + 2, tlen));
+		} else if (tag == 3 && tlen >= 1) {
+			dsCh = ord(buf, off + 2);
+		} else if (tag == 48) {
+			hasRsn = true;
+			rsnOweOnly = parseRsnIsOweOnly(buf, off + 2, tlen);
+		} else if (tag == 221 && tlen >= 4) {
+			let o0 = ord(buf, off + 2), o1 = ord(buf, off + 3), o2 = ord(buf, off + 4), o3 = ord(buf, off + 5);
+			// WPA1 vendor OUI 00:50:F2:01
+			if (o0 == 0x00 && o1 == 0x50 && o2 == 0xf2 && o3 == 0x01) {
+				hasWpa1 = true;
+			}
+			// WFA OWE Transition Mode IE: OUI 50:6F:9A, Type 0x1C, BSSID(6), SSIDLen(1), SSID(N)
+			if (o0 == 0x50 && o1 == 0x6f && o2 == 0x9a && o3 == 0x1c && tlen >= 11) {
+				owePeerBssid = macAt(buf, off + 6);
+				let slen = ord(buf, off + 12);
+				if (slen > 0 && 11 + slen <= tlen) {
+					owePeerSsid = cleanSsidBytes(substr(buf, off + 13, slen));
+				}
+			}
+		}
+		off += 2 + tlen;
+	}
+	return { ssid, dsCh, hasRsn, rsnOweOnly, hasWpa1, owePeerBssid, owePeerSsid };
+}
+
+// Discover router radios, phys, active VIFs, and local MACs
+function inspectRadios() {
+	let iwOut = runCmd('iw dev 2>/dev/null');
+	let phys = {};
+	let ownMacs = {};
+	let curPhy = null;
+	let curIf = null;
+
+	for (let line in split(iwOut, '\n')) {
+		let mp = match(line, /^phy#([0-9]+)/);
+		if (mp) {
+			curPhy = `phy${mp[1]}`;
+			if (!phys[curPhy]) phys[curPhy] = { phy: curPhy, phyNum: +mp[1], ifaces: [] };
+			curIf = null;
+			continue;
+		}
+		let mi = match(line, /^[ \t]+Interface[ \t]+([^ \t]+)/);
+		if (mi && curPhy) {
+			curIf = { ifname: mi[1], type: '', channel: 0, mac: '' };
+			push(phys[curPhy].ifaces, curIf);
+			continue;
+		}
+		if (!curIf) continue;
+		let mt = match(line, /^[ \t]+type[ \t]+([^ \t]+)/);
+		if (mt) curIf.type = mt[1];
+		let ma = match(line, /^[ \t]+addr[ \t]+([0-9a-fA-F:]{17})/);
+		if (ma) {
+			curIf.mac = uc(ma[1]);
+			ownMacs[curIf.mac] = true;
+		}
+		let mc = match(line, /^[ \t]+channel[ \t]+([0-9]+)/);
+		if (mc) curIf.channel = +mc[1];
+	}
+
+	// Map UCI radioId (radio0, radio1, ...) to phy & band
+	let ctx = uci.cursor();
+	let wCfg = ctx.get_all('wireless') ?? {};
+	let radios = {};
+	let radioOrder = [];
+	for (let k, v in wCfg) {
+		if (type(v) == 'object' && v['.type'] == 'wifi-device') push(radioOrder, k);
+	}
+	sort(radioOrder);
+
+	for (let i = 0; i < length(radioOrder); i++) {
+		let rid = radioOrder[i];
+		let cfg = wCfg[rid];
+		let mIdx = match(rid, /([0-9]+)$/);
+		let phyNum = mIdx ? +mIdx[1] : i;
+		let phyName = `phy${phyNum}`;
+		let bRaw = lc(`${cfg.band ?? cfg.hwmode ?? ''}`);
+		let band = (index(bRaw, '6') >= 0) ? '6' : (index(bRaw, '5') >= 0 || index(bRaw, 'a') >= 0) ? '5' : '24';
+
+		let pInfo = phys[phyName] ?? { phy: phyName, phyNum, ifaces: [] };
+		let activeVifs = filter(pInfo.ifaces, (x) => x.type == 'AP' || x.type == 'managed');
+		let primaryVif = length(activeVifs) ? activeVifs[0] : null;
+		let hasAp = length(filter(activeVifs, (x) => x.type == 'AP')) > 0;
+		let hasSta = length(filter(activeVifs, (x) => x.type == 'managed')) > 0;
+
+		radios[rid] = {
+			id: rid,
+			phy: phyName,
+			phyNum,
+			band,
+			hasActiveVif: length(activeVifs) > 0,
+			hasAp,
+			hasSta,
+			scanIfname: primaryVif ? primaryVif.ifname : null,
+			activeChannel: primaryVif ? primaryVif.channel : 0
+		};
+	}
+	return { radios, ownMacs };
+}
+
+// Parse CLI args
+let argBands = [];
+let mode = 'single';
+let duration = 15;
+for (let i = 0; i < length(ARGV); i++) {
+	if (ARGV[i] == '--bands' && i + 1 < length(ARGV)) {
+		argBands = filter(split(ARGV[++i], ','), (x) => length(trim(x)) > 0);
+	} else if (ARGV[i] == '--mode' && i + 1 < length(ARGV)) {
+		let m = ARGV[++i];
+		if (m == 'continuous' || m == 'single') mode = m;
+	} else if (ARGV[i] == '--duration' && i + 1 < length(ARGV)) {
+		let d = +ARGV[++i];
+		if (d >= 5 && d <= 60) duration = d;
+	}
+}
+
+// Write PID file & clean up any orphaned monitor VIFs first
+ensureDir();
+let pf = fs.open(PID_FILE, 'w', 0o600);
+if (pf) {
+	// Read our own PID from /proc/self
+	let sp = fs.readlink('/proc/self');
+	let selfPid = sp ? trim(sp) : '';
+	if (!length(selfPid)) {
+		let statRaw = fs.readfile('/proc/self/stat') ?? '';
+		let pm = match(statRaw, /^([0-9]+)/);
+		if (pm) selfPid = pm[1];
+	}
+	pf.write(`${selfPid}\n`);
+	pf.close();
+}
+
+cleanupMonitors();
+
+let startedAt = time();
+let maxRuntime = (mode == 'continuous') ? CONTINUOUS_MAX_SEC : duration;
+let inspected = inspectRadios();
+let radios = inspected.radios;
+let ownMacs = inspected.ownMacs;
+
+if (!length(argBands)) {
+	// Default: prefer radios without an active AP so user Wi-Fi stays untouched
+	for (let rid, r in radios) {
+		if (!r.hasAp) push(argBands, rid);
+	}
+	if (!length(argBands)) {
+		for (let rid, r in radios) push(argBands, rid);
+	}
+}
+
+let conn = ubus.connect();
+let activeMonitors = [];
+let openNetworks = {};   // bssid -> { bssid, ssid, radio_id, band, channel, signal, owe, last_seen }
+let oweSsidMap = {};     // bssid -> visible SSID learned from OWE Transition IE or sibling BSSID
+let encryptedBss = {};   // bssid -> true
+let clients = {};        // "bssid|mac" -> client record
+let pendingPairs = {};   // "bssid|mac" -> record awaiting beacon confirmation
+
+function isEncOpenOrOwe(enc) {
+	if (!enc || !enc.enabled) return { open: true, owe: false };
+	let auth = enc.authentication;
+	if (type(auth) == 'array' && length(auth) == 1 && lc(`${auth[0]}`) == 'owe') {
+		return { open: true, owe: true };
+	}
+	return { open: false, owe: false };
+}
+
+// Resolve hidden OWE BSSIDs to their companion Open AP's visible SSID on the same radio/channel
+function resolveHiddenOweSsids() {
+	for (let bssid, net in openNetworks) {
+		if (length(net.ssid)) continue;
+		if (length(oweSsidMap[bssid] ?? '')) {
+			net.ssid = oweSsidMap[bssid];
+			continue;
+		}
+		// Match companion BSSID on same channel sharing the first 5 octets (e.g. ...:7F:10 & ...:7F:11)
+		let pfx = substr(bssid, 0, 15);
+		let bestSsid = '';
+		for (let ob, onet in openNetworks) {
+			if (ob == bssid || !length(onet.ssid)) continue;
+			if (onet.channel == net.channel && substr(ob, 0, 15) == pfx) {
+				bestSsid = onet.ssid;
+				break;
+			}
+		}
+		if (length(bestSsid)) {
+			net.ssid = bestSsid;
+			oweSsidMap[bssid] = bestSsid;
+		}
+	}
+}
+
+function seedOpenNetworksFromScan(mon) {
+	if (!conn || !mon.scanIfname) return;
+	let now = time();
+	// Also seed currently associated open/OWE AP directly from iwinfo.info (instant)
+	try {
+		let info = conn.call('iwinfo', 'info', { device: mon.scanIfname });
+		let bssid = uc(trim(`${info?.bssid ?? ''}`));
+		let cls = isEncOpenOrOwe(info?.encryption);
+		if (length(bssid) == 17 && cls.open && !ownMacs[bssid]) {
+			openNetworks[bssid] = {
+				bssid,
+				ssid: trim(`${info.ssid ?? oweSsidMap[bssid] ?? ''}`),
+				radio_id: mon.radioId,
+				band: mon.band,
+				channel: +(info.channel ?? mon.currentChannel ?? 0),
+				signal: info.signal != null ? +info.signal : null,
+				owe: cls.owe,
+				last_seen: now
+			};
+		}
+	} catch (e) {}
+
+	let res = null;
+	try {
+		res = conn.call('iwinfo', 'scan', { device: mon.scanIfname });
+	} catch (e) {}
+	let list = res?.results ?? [];
+	now = time();
+	for (let item in list) {
+		let bssid = uc(trim(`${item.bssid ?? ''}`));
+		if (length(bssid) != 17) continue;
+		let cls = isEncOpenOrOwe(item.encryption);
+		if (!cls.open) {
+			encryptedBss[bssid] = true;
+			delete openNetworks[bssid];
+			continue;
+		}
+		delete encryptedBss[bssid];
+		let prev = openNetworks[bssid];
+		let ssid = trim(`${item.ssid ?? prev?.ssid ?? oweSsidMap[bssid] ?? ''}`);
+		openNetworks[bssid] = {
+			bssid,
+			ssid,
+			radio_id: mon.radioId,
+			band: mon.band,
+			channel: +(item.channel ?? prev?.channel ?? mon.currentChannel ?? 0),
+			signal: item.signal != null ? +item.signal : (prev?.signal ?? null),
+			owe: cls.owe || !!prev?.owe,
+			last_seen: now
+		};
+	}
+	resolveHiddenOweSsids();
+}
+
+function recordClient(bssid, clientMac, mon, ch, rssi, dir, now) {
+	if (length(bssid) != 17 || length(clientMac) != 17) return;
+	if (clientMac == bssid) return;
+	if (clientMac == '00:00:00:00:00:00' || clientMac == 'FF:FF:FF:FF:FF:FF') return;
+	if ((hex(substr(clientMac, 0, 2)) & 1) != 0) return; // multicast/broadcast
+	if (encryptedBss[bssid]) return;
+	if (openNetworks[clientMac] || encryptedBss[clientMac]) return; // never treat an AP BSSID as a client
+
+	let key = `${bssid}|${clientMac}`;
+	let openNet = openNetworks[bssid];
+
+	if (!openNet) {
+		// Buffer briefly in case beacon arrives right after data frame
+		if (length(keys(pendingPairs)) < 400) {
+			let p = pendingPairs[key] ?? {
+				mac: clientMac,
+				bssid,
+				radio_id: mon.radioId,
+				band: mon.band,
+				channel: ch || mon.currentChannel || 0,
+				signal: null,
+				ap_signal: null,
+				frames: 0,
+				tx_frames: 0,
+				rx_frames: 0,
+				first_seen: now,
+				last_seen: now
+			};
+			p.frames++;
+			if (dir == 'tx') {
+				p.tx_frames++;
+				if (rssi != null) p.signal = rssi;
+			} else {
+				p.rx_frames++;
+				if (rssi != null) p.ap_signal = rssi;
+			}
+			if (ch) p.channel = ch;
+			p.last_seen = now;
+			pendingPairs[key] = p;
+		}
+		return;
+	}
+
+	let rec = clients[key];
+	if (!rec) {
+		if (length(keys(clients)) >= MAX_CLIENTS) {
+			// Evict oldest last_seen client
+			let oldestK = null, oldestT = now + 1;
+			for (let k, v in clients) {
+				if (v.last_seen < oldestT) { oldestT = v.last_seen; oldestK = k; }
+			}
+			if (oldestK) delete clients[oldestK];
+		}
+		rec = {
+			mac: clientMac,
+			bssid,
+			ssid: openNet.ssid || '',
+			radio_id: mon.radioId,
+			band: openNet.band || mon.band,
+			channel: ch || openNet.channel || mon.currentChannel || 0,
+			signal: null,
+			ap_signal: openNet.signal ?? null,
+			frames: 0,
+			tx_frames: 0,
+			rx_frames: 0,
+			first_seen: now,
+			last_seen: now,
+			randomized: (hex(substr(clientMac, 0, 2)) & 0x02) != 0,
+			is_self: !!ownMacs[clientMac]
+		};
+		clients[key] = rec;
+	}
+
+	rec.frames++;
+	if (dir == 'tx') {
+		rec.tx_frames++;
+		if (rssi != null) rec.signal = rssi;
+	} else {
+		rec.rx_frames++;
+		if (rssi != null) rec.ap_signal = rssi;
+	}
+	if (openNet.ssid && !rec.ssid) rec.ssid = openNet.ssid;
+	if (ch) rec.channel = ch;
+	else if (!rec.channel && openNet.channel) rec.channel = openNet.channel;
+	rec.last_seen = now;
+}
+
+function promotePendingForBssid(bssid) {
+	let openNet = openNetworks[bssid];
+	if (!openNet) return;
+	let prefix = `${bssid}|`;
+	let toDelete = [];
+	for (let k, p in pendingPairs) {
+		if (substr(k, 0, length(prefix)) != prefix) continue;
+		push(toDelete, k);
+		let existing = clients[k];
+		if (!existing) {
+			clients[k] = {
+				mac: p.mac,
+				bssid: p.bssid,
+				ssid: openNet.ssid || '',
+				radio_id: p.radio_id,
+				band: openNet.band || p.band,
+				channel: p.channel || openNet.channel || 0,
+				signal: p.signal,
+				ap_signal: p.ap_signal ?? openNet.signal ?? null,
+				frames: p.frames,
+				tx_frames: p.tx_frames,
+				rx_frames: p.rx_frames,
+				first_seen: p.first_seen,
+				last_seen: p.last_seen,
+				randomized: (hex(substr(p.mac, 0, 2)) & 0x02) != 0,
+				is_self: !!ownMacs[p.mac]
+			};
+		} else {
+			existing.frames += p.frames;
+			existing.tx_frames += p.tx_frames;
+			existing.rx_frames += p.rx_frames;
+			if (p.signal != null) existing.signal = p.signal;
+			if (p.last_seen > existing.last_seen) existing.last_seen = p.last_seen;
+		}
+	}
+	for (let k in toDelete) delete pendingPairs[k];
+}
+
+function processPacket(buf, mon, now) {
+	let rt = parseRadiotap(buf);
+	if (!rt) return;
+	let off = rt.rtLen;
+	let len = length(buf);
+	if (len < off + 16) return;
+
+	let fc0 = ord(buf, off);
+	let fc1 = ord(buf, off + 1);
+	let ftype = (fc0 >> 2) & 3;
+	let subtype = (fc0 >> 4) & 0xf;
+	let ch = rt.channel || mon.currentChannel || 0;
+	let band = (rt.freq ? freqToBand(rt.freq) : '') || mon.band;
+
+	if (ftype == 1) {
+		// 2-address Control frames: BlockAckReq (8), BlockAck (9), PS-Poll (10), RTS (11)
+		if ((subtype == 8 || subtype == 9 || subtype == 10 || subtype == 11) && len >= off + 16) {
+			let a1 = macAt(buf, off + 4);
+			let a2 = macAt(buf, off + 10);
+			if (openNetworks[a1]) {
+				recordClient(a1, a2, mon, ch, rt.signal, 'tx', now);
+			} else if (openNetworks[a2] && subtype != 10) {
+				recordClient(a2, a1, mon, ch, rt.signal, 'rx', now);
+			}
+		}
+		return;
+	}
+
+	if (len < off + 24) return;
+
+	if (ftype == 0) {
+		// Management frames
+		if ((subtype == 8 || subtype == 5) && len >= off + 38) {
+			// Beacon (8) or Probe Response (5)
+			let bssid = macAt(buf, off + 16);
+			let cap0 = ord(buf, off + 34);
+			let privBit = (cap0 & 0x10) != 0;
+			let ie = parseMgmtIEs(buf, off + 36);
+			let isPlainOpen = !privBit && !ie.hasRsn && !ie.hasWpa1;
+			let isOweOpen = ie.hasRsn && ie.rsnOweOnly && !ie.hasWpa1;
+
+			// Learn companion OWE Transition Mode BSSID <-> visible SSID mapping from either side
+			if (length(ie.owePeerBssid) == 17) {
+				if (isPlainOpen && length(ie.ssid)) {
+					oweSsidMap[ie.owePeerBssid] = ie.ssid;
+					if (openNetworks[ie.owePeerBssid] && !length(openNetworks[ie.owePeerBssid].ssid)) {
+						openNetworks[ie.owePeerBssid].ssid = ie.ssid;
+					}
+				} else if (isOweOpen && length(ie.owePeerSsid)) {
+					oweSsidMap[bssid] = ie.owePeerSsid;
+				}
+			}
+
+			if (!isPlainOpen && !isOweOpen) {
+				encryptedBss[bssid] = true;
+				delete openNetworks[bssid];
+				return;
+			}
+			delete encryptedBss[bssid];
+			let realCh = ie.dsCh || ch;
+			let prev = openNetworks[bssid];
+			if (!prev && length(keys(openNetworks)) >= MAX_OPEN_BSS) return;
+			let resolvedSsid = length(ie.ssid)
+				? ie.ssid
+				: (length(ie.owePeerSsid) ? ie.owePeerSsid : (oweSsidMap[bssid] ?? prev?.ssid ?? ''));
+			openNetworks[bssid] = {
+				bssid,
+				ssid: resolvedSsid,
+				radio_id: mon.radioId,
+				band,
+				channel: realCh || prev?.channel || 0,
+				signal: rt.signal != null ? rt.signal : (prev?.signal ?? null),
+				owe: isOweOpen || !!prev?.owe,
+				last_seen: now
+			};
+			if (!length(openNetworks[bssid].ssid)) resolveHiddenOweSsids();
+			promotePendingForBssid(bssid);
+			return;
+		}
+		// Assoc/Reassoc/Auth management frames reveal client <-> BSSID
+		if (subtype == 0 || subtype == 1 || subtype == 2 || subtype == 3 || subtype == 11) {
+			let a1 = macAt(buf, off + 4);
+			let a2 = macAt(buf, off + 10);
+			let a3 = macAt(buf, off + 16);
+			if (a1 == a3 && a2 != a3) {
+				recordClient(a3, a2, mon, ch, rt.signal, 'tx', now);
+			} else if (a2 == a3 && a1 != a3) {
+				recordClient(a3, a1, mon, ch, rt.signal, 'rx', now);
+			}
+		}
+		return;
+	}
+
+	if (ftype == 2) {
+		// Data frames (including Null Data & QoS Data)
+		let toDs = fc1 & 1;
+		let fromDs = (fc1 >> 1) & 1;
+		let a1 = macAt(buf, off + 4);
+		let a2 = macAt(buf, off + 10);
+		if (toDs && !fromDs) {
+			// Client (Addr2) -> AP (Addr1 = BSSID)
+			recordClient(a1, a2, mon, ch, rt.signal, 'tx', now);
+		} else if (!toDs && fromDs) {
+			// AP (Addr2 = BSSID) -> Client (Addr1)
+			recordClient(a2, a1, mon, ch, rt.signal, 'rx', now);
+		}
+	}
+}
+
+function buildSnapshot(running, errMsg) {
+	let now = time();
+	let elapsed = now - startedAt;
+	let openList = [];
+	for (let bssid, net in openNetworks) {
+		let count = 0;
+		for (let k, c in clients) {
+			if (c.bssid == bssid) count++;
+		}
+		push(openList, {
+			bssid: net.bssid,
+			ssid: net.ssid || '<Hidden>',
+			radio_id: net.radio_id,
+			band: net.band,
+			channel: net.channel,
+			signal: net.signal,
+			owe: !!net.owe,
+			client_count: count,
+			last_seen: net.last_seen
+		});
+	}
+	sort(openList, (a, b) => (b.client_count - a.client_count) || (b.last_seen - a.last_seen));
+
+	let clientList = [];
+	for (let k, c in clients) {
+		let openNet = openNetworks[c.bssid];
+		push(clientList, {
+			mac: c.mac,
+			bssid: c.bssid,
+			ssid: (openNet?.ssid || c.ssid || '<Hidden>'),
+			radio_id: c.radio_id,
+			band: c.band,
+			channel: c.channel || openNet?.channel || 0,
+			signal: c.signal,
+			ap_signal: c.ap_signal,
+			owe: !!openNet?.owe,
+			frames: c.frames,
+			tx_frames: c.tx_frames,
+			rx_frames: c.rx_frames,
+			first_seen: c.first_seen,
+			last_seen: c.last_seen,
+			randomized: c.randomized,
+			is_self: c.is_self
+		});
+	}
+	sort(clientList, (a, b) => (b.last_seen - a.last_seen));
+
+	let bandMeta = [];
+	for (let mon in activeMonitors) {
+		push(bandMeta, {
+			radio_id: mon.radioId,
+			band: mon.band,
+			phy: mon.phy,
+			channel_mode: mon.canHop ? 'hopping_open' : 'rolling_offchannel',
+			current_channel: mon.currentChannel,
+			target_channels: mon.targetChannels ?? [],
+			has_ap: mon.hasAp,
+			has_sta: mon.hasSta
+		});
+	}
+
+	return {
+		running,
+		mode,
+		bands: argBands,
+		band_meta: bandMeta,
+		started_at: startedAt,
+		updated_at: now,
+		duration_sec: mode == 'single' ? duration : 0,
+		elapsed_sec: elapsed,
+		remaining_sec: mode == 'single' ? (duration > elapsed ? (duration - elapsed) : 0) : 0,
+		open_networks: openList,
+		clients: clientList,
+		error: errMsg || ''
+	};
+}
+
+// Create monitor VIFs and bind AF_PACKET sockets for each requested band
+let setupError = '';
+for (let rid in argBands) {
+	let r = radios[rid];
+	if (!r) continue;
+	let ifname = `pksurvey${r.phyNum}`;
+	runCmd(`iw dev ${ifname} del 2>/dev/null`);
+	runCmd(`iw phy ${r.phy} interface add ${ifname} type monitor flags otherbss control 2>/dev/null || iw phy ${r.phy} interface add ${ifname} type monitor flags otherbss 2>/dev/null || iw phy ${r.phy} interface add ${ifname} type monitor 2>/dev/null`);
+	runCmd(`ip link set ${ifname} up 2>/dev/null; ip link set ${ifname} promisc on 2>/dev/null`);
+
+	let s = sock.create(sock.AF_PACKET, sock.SOCK_RAW | sock.SOCK_NONBLOCK, 0x0003);
+	if (!s) {
+		setupError = `Failed to create raw packet socket: ${sock.error()}`;
+		continue;
+	}
+	let bound = s.bind({
+		family: sock.AF_PACKET,
+		interface: ifname,
+		address: '00:00:00:00:00:00',
+		protocol: 0x0003
+	});
+	if (!bound) {
+		setupError = `Failed to bind monitor ${ifname}: ${sock.error()}`;
+		try { s.close(); } catch (e) {}
+		runCmd(`iw dev ${ifname} del 2>/dev/null`);
+		continue;
+	}
+
+	push(createdMonIfaces, ifname);
+	push(openSockets, s);
+	let canHop = !r.hasActiveVif;
+	let hopList = (r.band == '5') ? CHANS_5 : CHANS_24;
+	let curCh = r.activeChannel || hopList[0];
+	if (canHop) {
+		runCmd(`iw dev ${ifname} set channel ${curCh} 2>/dev/null`);
+	}
+
+	push(activeMonitors, {
+		radioId: r.id,
+		phy: r.phy,
+		band: r.band,
+		ifname,
+		sock: s,
+		canHop,
+		hopList,
+		targetChannels: [],
+		hopIdx: -1,
+		activeChannel: r.activeChannel || 0,
+		currentChannel: curCh,
+		hasAp: r.hasAp,
+		hasSta: r.hasSta,
+		scanIfname: r.scanIfname
+	});
+}
+
+if (!length(activeMonitors)) {
+	cleanupMonitors();
+	writeJsonAtomic(buildSnapshot(false, setupError || 'No selectable wireless radio available for monitor survey.'));
+	fs.unlink(PID_FILE);
+	exit(1);
+}
+
+// Compute the deduplicated list of channels containing discovered open networks for a radio,
+// ordered by strongest open AP RSSI first so nearby open channels are surveyed immediately.
+function refreshTargetChannels(mon) {
+	let bestSig = {};
+	for (let bssid, net in openNetworks) {
+		if (net.radio_id != mon.radioId && net.band != mon.band) continue;
+		let c = +net.channel;
+		if (c <= 0) continue;
+		let sig = (net.signal != null) ? +net.signal : -100;
+		if (bestSig[c] == null || sig > bestSig[c]) {
+			bestSig[c] = sig;
+		}
+	}
+	let chs = map(keys(bestSig), (k) => +k);
+	sort(chs, (a, b) => (bestSig[b] - bestSig[a]) || (a - b));
+	if (!length(chs)) {
+		// Fallback to primary band channels if no open AP was heard yet
+		chs = (mon.band == '5') ? [36, 40, 44, 48, 149, 153, 157, 161, 165] : [1, 6, 11];
+	}
+	mon.targetChannels = chs;
+}
+
+// Step a monitor to the next open-network channel (never skips a channel on EBUSY)
+function rollToNextChannel(mon) {
+	if (!length(mon.targetChannels)) refreshTargetChannels(mon);
+	if (!length(mon.targetChannels)) return false;
+
+	let nextIdx = (mon.hopIdx + 1) % length(mon.targetChannels);
+	let nextCh = mon.targetChannels[nextIdx];
+
+	if (mon.canHop) {
+		runCmd(`iw dev ${mon.ifname} set channel ${nextCh} 2>/dev/null`);
+		mon.hopIdx = nextIdx;
+		mon.currentChannel = nextCh;
+		return true;
+	}
+
+	// Active AP/STA radio: never disrupt home channel; use non-blocking mac80211 passive off-channel dwell!
+	if (!mon.scanIfname) return false;
+	if (nextCh == mon.activeChannel) {
+		mon.hopIdx = nextIdx;
+		mon.currentChannel = nextCh;
+		return true;
+	}
+	let freq = channelToFreq(nextCh);
+	if (!freq) {
+		mon.hopIdx = nextIdx;
+		return false;
+	}
+	let apFlag = mon.hasAp ? 'ap-force ' : '';
+	let rc = system(`iw dev ${mon.scanIfname} scan trigger freq ${freq} duration 600 ${apFlag}passive >/dev/null 2>&1`);
+	if (rc != 0) {
+		rc = system(`iw dev ${mon.scanIfname} scan trigger freq ${freq} duration 500 ${apFlag}passive >/dev/null 2>&1`);
+	}
+	if (rc != 0) {
+		rc = system(`iw dev ${mon.scanIfname} scan trigger freq ${freq} ${apFlag}passive >/dev/null 2>&1`);
+	}
+	if (rc == 0) {
+		mon.hopIdx = nextIdx;
+		mon.currentChannel = nextCh;
+		return true;
+	}
+	// Previous scan dwell still finishing (EBUSY) — retry same channel on next tick
+	return false;
+}
+
+// Write immediate running status before seeding, then discover open networks on every selected band
+writeJsonAtomic(buildSnapshot(true, ''));
+for (let mon in activeMonitors) {
+	if (mon.scanIfname) {
+		seedOpenNetworksFromScan(mon);
+	} else if (mon.canHop) {
+		// Idle radio discovery pass (~200ms per channel) to locate open BSSIDs before targeted rolling
+		for (let ch in mon.hopList) {
+			if (stopRequested) break;
+			runCmd(`iw dev ${mon.ifname} set channel ${ch} 2>/dev/null`);
+			mon.currentChannel = ch;
+			let r = sock.poll(200, [mon.sock, sock.POLLIN]);
+			if (r && length(r)) {
+				let now = time();
+				for (let k = 0; k < 128; k++) {
+					let buf = mon.sock.recv(512);
+					if (!buf || length(buf) < 28) break;
+					processPacket(buf, mon, now);
+				}
+			}
+		}
+	}
+	refreshTargetChannels(mon);
+}
+
+// Start sweep countdown AFTER open-network discovery so full duration rolls through open channels!
+startedAt = time();
+// Drain any frames already buffered in the monitor socket during discovery
+for (let mon in activeMonitors) {
+	let drainMax = 512;
+	while (drainMax-- > 0) {
+		let buf = mon.sock.recv(512);
+		if (!buf || length(buf) < 28) break;
+		processPacket(buf, mon, startedAt);
+	}
+	// Kick off the very first open-channel roll immediately
+	rollToNextChannel(mon);
+}
+writeJsonAtomic(buildSnapshot(true, ''));
+
+let lastFlush = time();
+let lastScan = time();
+let lastRollAt = time();
+
+// Main passive capture loop: roll through every discovered open-network channel (~1s dwell per channel)
+while (!stopRequested) {
+	let now = time();
+	if (now - startedAt >= maxRuntime) break;
+
+	let pollFds = [];
+	for (let mon in activeMonitors) {
+		push(pollFds, [mon.sock, sock.POLLIN]);
+	}
+	let ready = sock.poll(120, ...pollFds);
+	if (ready && length(ready)) {
+		let pktNow = time();
+		for (let i = 0; i < length(activeMonitors); i++) {
+			let mon = activeMonitors[i];
+			let maxBurst = 192;
+			while (maxBurst-- > 0) {
+				let buf = mon.sock.recv(512);
+				if (!buf || length(buf) < 28) break;
+				processPacket(buf, mon, pktNow);
+			}
+		}
+	}
+
+	now = time();
+	// Roll to the next open-network channel every ~1 second (without re-sorting mid-round)
+	if (now - lastRollAt >= 1) {
+		lastRollAt = now;
+		for (let mon in activeMonitors) {
+			rollToNextChannel(mon);
+		}
+	}
+
+	// Periodically re-scan in continuous mode to catch newly appearing open APs
+	if (mode == 'continuous' && now - lastScan >= 25) {
+		lastScan = now;
+		for (let mon in activeMonitors) {
+			if (mon.scanIfname) {
+				seedOpenNetworksFromScan(mon);
+				refreshTargetChannels(mon);
+			}
+		}
+	}
+
+	// Flush live JSON snapshot every 1 second
+	if (now - lastFlush >= 1) {
+		lastFlush = now;
+		writeJsonAtomic(buildSnapshot(true, ''));
+	}
+}
+
+cleanupMonitors();
+writeJsonAtomic(buildSnapshot(false, ''));
+fs.unlink(PID_FILE);
+if (conn) conn.disconnect();

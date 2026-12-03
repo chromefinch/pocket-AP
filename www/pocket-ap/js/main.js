@@ -14,6 +14,7 @@ import { renderPortalBanner } from './components/portal-banner.js';
 import { dashboardView } from './views/dashboard.js';
 import { hotspotView } from './views/hotspot.js';
 import { wifiClientView } from './views/wifi-client.js';
+import { clientSurveyView } from './views/client-survey.js';
 import { dhcpView } from './views/dhcp.js';
 import { networkingView } from './views/networking.js';
 import { vpnView } from './views/vpn.js';
@@ -26,6 +27,7 @@ const VIEWS = {
   dashboard: dashboardView,
   hotspot: hotspotView,
   'wifi-client': wifiClientView,
+  'client-survey': clientSurveyView,
   dhcp: dhcpView,
   networking: networkingView,
   vpn: vpnView,

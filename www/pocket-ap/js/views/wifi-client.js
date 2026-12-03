@@ -3,7 +3,7 @@
 import { esc, icon, fmtUptime, renderSignalBars } from '../utils/dom.js';
 import {
   scanWifiNetworks, joinWifiRepeater, disconnectWifiRepeater, runDiagnostic,
-  saveWifiProfiles, setDnsRebindProtection, cloneMacAddress,
+  saveWifiProfiles, setDnsRebindProtection, cloneMacAddress, normalizeUnicastMac,
   startPortalMode, stopPortalMode, probePortalMode, syncApSta
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
@@ -70,6 +70,7 @@ export const wifiClientView = {
               <div class="kv-box">
                 <div class="kv-row"><span class="kv-k">WWAN IPv4</span><span class="kv-v">${esc(sta.ipv4 || 'Pending DHCP')}</span></div>
                 <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v">${esc(sta.gateway || '—')}</span></div>
+                <div class="kv-row"><span class="kv-k">Client MAC</span><span class="kv-v mono" style="font-size:0.84rem;">${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}</span></div>
                 <div class="kv-row"><span class="kv-k">Uptime</span><span class="kv-v">${sta.wwanUp ? esc(fmtUptime(sta.uptime)) : '—'}</span></div>
               </div>
             </div>
@@ -177,6 +178,18 @@ export const wifiClientView = {
                         </div>
                       </div>
 
+                      <div class="field" style="margin-bottom:4px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                          <label>Client MAC</label>
+                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${(saved?.macaddr || (isConnected && sta.customMac)) ? 'color:var(--accent); font-weight:600;' : ''}">${(saved?.macaddr || (isConnected && sta.customMac)) ? 'Custom' : 'Factory'}</span>
+                        </div>
+                        <div class="input-row">
+                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(saved?.macaddr || (isConnected ? sta.customMac : '') || '')}" ${isOwn ? 'disabled' : ''} placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
+                          <button type="button" class="btn btn-sm" data-gen-mac ${isOwn ? 'disabled' : ''} title="Generate random locally-administered unicast MAC">Generate</button>
+                          <button type="button" class="btn btn-sm btn-icon" data-clear-card-mac ${isOwn ? 'disabled' : ''} title="Reset to factory MAC" aria-label="Reset to factory MAC">&times;</button>
+                        </div>
+                      </div>
+
                       <div class="wifi-card-actions">
                         <button type="submit" class="btn btn-sm btn-primary" ${isOwn ? 'disabled' : ''}>
                           ${isConnected ? 'Reconnect' : 'Connect'}
@@ -203,7 +216,7 @@ export const wifiClientView = {
                 ${savedProfiles.map((p, idx) => {
                   const isConnected = sta.wwanUp && sta.ssid === p.ssid;
                   return `
-                    <div class="wifi-card ${isConnected ? 'connected' : ''}">
+                    <form class="wifi-card ${isConnected ? 'connected' : ''}" data-saved-form="${idx}">
                       <div class="wifi-card-head">
                         <div class="wifi-card-ssid">${icon('wifi', 'icon-sm')} ${esc(p.ssid)}</div>
                         <span class="pill ${isConnected ? 'good' : 'accent'}">${isConnected ? 'Active' : esc(p.bandLabel || p.radioId)}</span>
@@ -213,11 +226,22 @@ export const wifiClientView = {
                         ${p.channel || p.widthMhz ? `<div class="wifi-meta-k">Ch / Width</div><div>${p.channel ? `Ch ${esc(p.channel)}` : '—'}${p.widthMhz ? ` • ${p.widthMhz} MHz` : ''}</div>` : ''}
                         <div class="wifi-meta-k">Security</div><div>${p.locked ? esc(p.encryption) : 'Open'}</div>
                       </div>
+                      <div class="field" style="margin-bottom:4px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+                          <label>Client MAC</label>
+                          <span class="hint" data-mac-badge style="font-size:0.72rem; ${p.macaddr ? 'color:var(--accent); font-weight:600;' : ''}">${p.macaddr ? 'Custom' : 'Factory'}</span>
+                        </div>
+                        <div class="input-row">
+                          <input type="text" name="macaddr" class="mono" style="font-size:0.78rem;" value="${esc(p.macaddr || '')}" placeholder="Factory MAC (auto)" maxlength="17" autocomplete="off" spellcheck="false">
+                          <button type="button" class="btn btn-sm" data-gen-mac title="Generate random locally-administered unicast MAC">Generate</button>
+                          <button type="button" class="btn btn-sm btn-icon" data-clear-card-mac title="Reset to factory MAC" aria-label="Reset to factory MAC">&times;</button>
+                        </div>
+                      </div>
                       <div class="wifi-card-actions">
-                        <button type="button" class="btn btn-sm btn-primary" data-connect-saved="${idx}">${isConnected ? 'Reconnect' : 'Connect'}</button>
+                        <button type="submit" class="btn btn-sm btn-primary" data-connect-saved="${idx}">${isConnected ? 'Reconnect' : 'Connect'}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-saved="${idx}">Delete</button>
                       </div>
-                    </div>
+                    </form>
                   `;
                 }).join('')}
               </div>
@@ -329,6 +353,44 @@ export const wifiClientView = {
       });
     });
 
+    // Per-card Client MAC Generate / Clear / Live Badge handlers (Nearby & Known Networks)
+    const syncMacBadge = (fieldEl, labelOverride) => {
+      const input = fieldEl?.querySelector('input[name="macaddr"]');
+      const badge = fieldEl?.querySelector('[data-mac-badge]');
+      if (!input || !badge) return;
+      const val = input.value.trim();
+      if (!val) {
+        badge.textContent = 'Factory';
+        badge.style.color = '';
+        badge.style.fontWeight = '';
+      } else {
+        badge.textContent = labelOverride || 'Custom';
+        badge.style.color = 'var(--accent)';
+        badge.style.fontWeight = '600';
+      }
+    };
+    container.querySelectorAll('[data-gen-mac]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const field = btn.closest('.field');
+        const input = field?.querySelector('input[name="macaddr"]');
+        if (!input) return;
+        input.value = randomLocallyAdministeredMac();
+        syncMacBadge(field, 'Generated');
+      });
+    });
+    container.querySelectorAll('[data-clear-card-mac]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const field = btn.closest('.field');
+        const input = field?.querySelector('input[name="macaddr"]');
+        if (!input) return;
+        input.value = '';
+        syncMacBadge(field);
+      });
+    });
+    container.querySelectorAll('input[name="macaddr"]').forEach((input) => {
+      input.addEventListener('input', () => syncMacBadge(input.closest('.field')));
+    });
+
     // Resync AP+STA button
     container.querySelector('#btn-sta-resync')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;
@@ -353,6 +415,9 @@ export const wifiClientView = {
 
     const notifyJoinResult = (net, info) => {
       if (!info) return;
+      if (info.macaddr) {
+        pushToast(`Connecting to "${net.ssid}" with custom Client MAC ${info.macaddr}.`, 'info', 5000);
+      }
       if (info.sharedWithAp) {
         const synced = [
           info.adjustedChannel ? `Ch ${info.adjustedChannel}` : '',
@@ -367,7 +432,8 @@ export const wifiClientView = {
     };
 
     // Helper to upsert profile in /etc/pocket-ap/wifi-profiles.json
-    const upsertProfile = async (net, key) => {
+    const upsertProfile = async (net, key, macaddr = '') => {
+      const cleanMac = normalizeUnicastMac(macaddr);
       const next = savedProfiles.filter((p) => !(p.ssid === net.ssid && p.radioId === net.radioId));
       next.unshift({
         ssid: net.ssid,
@@ -379,6 +445,7 @@ export const wifiClientView = {
         key: net.locked ? key : '',
         locked: !!net.locked,
         bssid: net.bssid || '',
+        macaddr: cleanMac,
         savedAt: Math.floor(Date.now() / 1000)
       });
       await saveWifiProfiles(next).catch(() => {});
@@ -391,19 +458,22 @@ export const wifiClientView = {
         const net = scanResults[Number(form.dataset.joinIdx)];
         if (!net) return;
         const key = form.key.value;
+        const rawMac = form.macaddr ? form.macaddr.value : '';
         const submitBtn = form.querySelector('button[type="submit"]');
+        const origLabel = submitBtn.textContent;
         submitBtn.disabled = true;
         submitBtn.textContent = 'Connecting…';
         try {
-          await upsertProfile(net, key);
-          const info = await joinWifiRepeater(net, key);
+          const cleanMac = normalizeUnicastMac(rawMac);
+          await upsertProfile(net, key, cleanMac);
+          const info = await joinWifiRepeater(net, key, { macaddr: cleanMac });
           notifyJoinResult(net, info);
-          openRollback(`Join upstream Wi-Fi "${net.ssid}"`, 90);
+          openRollback(`Join upstream Wi-Fi "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
           setTimeout(refresh, 2500);
         } catch (err) {
           pushToast(err.message || 'Failed to join network.', 'crit');
           submitBtn.disabled = false;
-          submitBtn.textContent = 'Connect';
+          submitBtn.textContent = origLabel;
         }
       });
     });
@@ -415,28 +485,43 @@ export const wifiClientView = {
         const net = scanResults[idx];
         const form = btn.closest('form');
         if (!net || !form) return;
-        await upsertProfile(net, form.key.value);
-        pushToast(`Saved "${net.ssid}" to Known Networks.`, 'good');
-        refresh();
+        try {
+          const cleanMac = normalizeUnicastMac(form.macaddr ? form.macaddr.value : '');
+          await upsertProfile(net, form.key.value, cleanMac);
+          pushToast(`Saved "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''} to Known Networks.`, 'good');
+          refresh();
+        } catch (err) {
+          pushToast(err.message || 'Invalid MAC address.', 'crit');
+        }
       });
     });
 
     // Connect / Delete Saved profiles
-    container.querySelectorAll('[data-connect-saved]').forEach((btn) => {
-      btn.addEventListener('click', async () => {
-        const p = savedProfiles[Number(btn.dataset.connectSaved)];
+    container.querySelectorAll('[data-saved-form]').forEach((form) => {
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const idx = Number(form.dataset.savedForm);
+        const p = savedProfiles[idx];
         if (!p) return;
+        const btn = form.querySelector('button[type="submit"]');
+        const origLabel = btn.textContent;
+        const rawMac = form.macaddr ? form.macaddr.value : (p.macaddr || '');
         btn.disabled = true;
         btn.textContent = 'Connecting…';
         try {
-          const info = await joinWifiRepeater(p, p.key || '');
+          const cleanMac = normalizeUnicastMac(rawMac);
+          if (cleanMac !== (p.macaddr || '')) {
+            const next = savedProfiles.map((item, i) => (i === idx ? { ...item, macaddr: cleanMac } : item));
+            await saveWifiProfiles(next).catch(() => {});
+          }
+          const info = await joinWifiRepeater(p, p.key || '', { macaddr: cleanMac });
           notifyJoinResult(p, info);
-          openRollback(`Switch Wi-Fi repeater to "${p.ssid}"`, 90);
+          openRollback(`Switch Wi-Fi repeater to "${p.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
           setTimeout(refresh, 2500);
         } catch (err) {
           pushToast(err.message, 'crit');
           btn.disabled = false;
-          btn.textContent = 'Connect';
+          btn.textContent = origLabel;
         }
       });
     });

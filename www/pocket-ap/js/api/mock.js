@@ -488,6 +488,37 @@ export function mockUbusCall(object, method, params = {}) {
       state.wifiProfiles = Array.isArray(params.profiles) ? [...params.profiles] : [];
       return { ok: true, profiles: [...state.wifiProfiles] };
     }
+    if (method === 'client_survey_status' || method === 'client_survey_start' || method === 'client_survey_stop' || method === 'client_survey_clear') {
+      const now = Math.floor(Date.now() / 1000);
+      if (method === 'client_survey_start') state.clientSurveyRunning = true;
+      if (method === 'client_survey_stop') state.clientSurveyRunning = false;
+      if (method === 'client_survey_clear') state.clientSurveyCleared = true;
+      else if (method === 'client_survey_start') state.clientSurveyCleared = false;
+      const cleared = !!state.clientSurveyCleared;
+      return {
+        ok: true,
+        available: true,
+        running: !!state.clientSurveyRunning,
+        mode: params?.mode || 'single',
+        bands: params?.bands || ['radio0'],
+        band_meta: [{ radio_id: 'radio0', band: '24', phy: 'phy0', channel_mode: 'passive_on_channel', current_channel: 11, has_ap: false, has_sta: true }],
+        started_at: now - 5,
+        updated_at: now,
+        duration_sec: 15,
+        elapsed_sec: 5,
+        remaining_sec: state.clientSurveyRunning ? 10 : 0,
+        open_networks: cleared ? [] : [
+          { bssid: '34:8A:12:8A:A8:40', ssid: 'Hotel_Guest_WiFi', radio_id: 'radio0', band: '24', channel: 11, signal: -54, client_count: 2, last_seen: now - 1 },
+          { bssid: 'A4:2B:B0:11:CC:20', ssid: 'Lobby_Free_WiFi', radio_id: 'radio0', band: '24', channel: 6, signal: -67, client_count: 1, last_seen: now - 4 }
+        ],
+        clients: cleared ? [] : [
+          { mac: '4E:12:A9:33:C1:04', bssid: '34:8A:12:8A:A8:40', ssid: 'Hotel_Guest_WiFi', radio_id: 'radio0', band: '24', channel: 11, signal: -58, ap_signal: -54, frames: 28, tx_frames: 16, rx_frames: 12, first_seen: now - 12, last_seen: now - 1, randomized: true, is_self: false },
+          { mac: 'D2:44:8F:01:22:7A', bssid: '34:8A:12:8A:A8:40', ssid: 'Hotel_Guest_WiFi', radio_id: 'radio0', band: '24', channel: 11, signal: -66, ap_signal: -54, frames: 9, tx_frames: 5, rx_frames: 4, first_seen: now - 10, last_seen: now - 3, randomized: true, is_self: false },
+          { mac: '8C:85:90:41:10:EE', bssid: 'A4:2B:B0:11:CC:20', ssid: 'Lobby_Free_WiFi', radio_id: 'radio0', band: '24', channel: 6, signal: -71, ap_signal: -67, frames: 5, tx_frames: 2, rx_frames: 3, first_seen: now - 9, last_seen: now - 5, randomized: false, is_self: false }
+        ],
+        error: ''
+      };
+    }
     if (method === 'landing_get') {
       return { mode: state.landingMode, luci_url: '/cgi-bin/luci/', pocket_ap_url: '/pocket-ap/' };
     }

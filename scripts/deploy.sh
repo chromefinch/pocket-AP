@@ -12,7 +12,7 @@ echo "==> Deploying Pocket-AP to ${USER}@${ROUTER} ..."
 ssh -o StrictHostKeyChecking=accept-new "${USER}@${ROUTER}" 'mkdir -p /www/pocket-ap /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button'
 tar -C "${ROOT_DIR}/www" -cf - pocket-ap | ssh "${USER}@${ROUTER}" 'rm -rf /www/pocket-ap && tar -C /www -xf - && chown -R root:root /www/pocket-ap'
 
-# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, and hardware switch handler
+# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, and hardware switch handler
 tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/share/rpcd/acl.d/pocket-ap.json \
   usr/share/rpcd/ucode/pocket-ap \
@@ -20,16 +20,26 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/libexec/pocket-ap-apsta \
   usr/libexec/pocket-ap-switch \
   usr/libexec/pocket-ap-adguard \
+  usr/libexec/pocket-ap-client-survey \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
   | ssh "${USER}@${ROUTER}" 'tar -C / -xf -'
 
-# 3. Enforce root ownership, permissions, install/configure AdGuard Home, and reload rpcd
+# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket, and reload rpcd
 ssh "${USER}@${ROUTER}" '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
+
+  if [ ! -f /usr/lib/ucode/socket.so ]; then
+    echo "==> Installing ucode-mod-socket..."
+    if [ -x /usr/bin/apk ]; then
+      apk update && apk add ucode-mod-socket || echo "WARN: apk add ucode-mod-socket failed (offline?)"
+    elif [ -x /bin/opkg ]; then
+      opkg update && opkg install ucode-mod-socket || echo "WARN: opkg install ucode-mod-socket failed (offline?)"
+    fi
+  fi
 
   if [ ! -x /usr/bin/AdGuardHome ]; then
     echo "==> Installing AdGuard Home..."

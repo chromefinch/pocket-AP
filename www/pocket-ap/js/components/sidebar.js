@@ -7,6 +7,7 @@ export const NAV_ITEMS = [
   { id: 'dashboard', label: 'Dashboard', icon: 'dashboard' },
   { id: 'hotspot', label: 'Hotspot', icon: 'hotspot' },
   { id: 'wifi-client', label: 'Wi-Fi Client', icon: 'wifi' },
+  { id: 'client-survey', label: 'Client Survey', icon: 'radar' },
   { id: 'dhcp', label: 'DHCP Server', icon: 'dhcp' },
   { id: 'networking', label: 'Networking', icon: 'network' },
   { id: 'vpn', label: 'VPN', icon: 'vpn' },
@@ -51,6 +52,9 @@ function navBadge(id, snap) {
   }
   if (id === 'wifi-client' && snap.uplinks.repeater.up) {
     return `<span class="nav-badge good">up</span>`;
+  }
+  if (id === 'client-survey' && snap.clientSurveyRunning) {
+    return `<span class="nav-badge good">live</span>`;
   }
   if (id === 'dhcp') {
     return `<span class="nav-badge">${snap.clients.length}</span>`;
