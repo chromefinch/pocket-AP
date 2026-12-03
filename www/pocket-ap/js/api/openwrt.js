@@ -559,7 +559,9 @@ export async function fetchSnapshot() {
       return {
         name,
         up: !!liveIf?.up,
+        disabled: isTruthy(s.disabled),
         addresses: Array.isArray(s.addresses) ? s.addresses : (s.addresses ? [s.addresses] : []),
+        dns: Array.isArray(s.dns) ? s.dns : (s.dns ? [s.dns] : []),
         listenPort: s.listen_port || liveWg?.listen_port || '',
         publicKey: liveWg?.public_key || '',
         peers,
@@ -1234,15 +1236,27 @@ export async function importWireguardProfile(ifName, confText) {
 
   const ifaceVals = {
     proto: 'wireguard',
+    disabled: '0',
     private_key: parsed.iface.privatekey,
     addresses
   };
   if (parsed.iface.listenport) ifaceVals.listen_port = parsed.iface.listenport;
   if (parsed.iface.mtu) ifaceVals.mtu = parsed.iface.mtu;
+  const dnsList = (parsed.iface.dns || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (dnsList.length) ifaceVals.dns = dnsList;
 
   const netUci = (await uciGet('network'))?.values ?? {};
-  if (netUci[name]) await uciSet('network', name, ifaceVals);
-  else await uciAdd('network', 'interface', name, ifaceVals);
+  if (netUci[name]) {
+    await uciSet('network', name, ifaceVals);
+    if (!dnsList.length && netUci[name].dns) {
+      await uciDelete('network', name, 'dns').catch(() => {});
+    }
+  } else {
+    await uciAdd('network', 'interface', name, ifaceVals);
+  }
 
   // Remove old peers for this interface before adding imported peers
   for (const [secId, sec] of Object.entries(netUci)) {
@@ -1268,8 +1282,16 @@ export async function importWireguardProfile(ifName, confText) {
   }
 
   // Add WG interface to WAN firewall zone so LAN traffic NATs through VPN tunnel
+  // (skip if already assigned to a dedicated vpn firewall zone to prevent duplicate zone membership)
   const fwUci = (await uciGet('firewall'))?.values ?? {};
-  const wanZone = Object.entries(fwUci).find(([, s]) => s && s['.type'] === 'zone' && s.name === 'wan');
+  const inVpnZone = Object.values(fwUci).some((s) => {
+    if (!s || s['.type'] !== 'zone' || s.name !== 'vpn') return false;
+    const znets = Array.isArray(s.network) ? s.network : (s.network ? [s.network] : []);
+    return znets.includes(name);
+  });
+  const wanZone = !inVpnZone
+    ? Object.entries(fwUci).find(([, s]) => s && s['.type'] === 'zone' && s.name === 'wan')
+    : null;
   if (wanZone) {
     const [zoneId, z] = wanZone;
     const nets = Array.isArray(z.network) ? [...z.network] : (z.network ? [z.network] : []);
@@ -1282,14 +1304,54 @@ export async function importWireguardProfile(ifName, confText) {
   await uciApplyRollback(95);
 }
 
+export async function toggleWireguardInterface(name, enable) {
+  await uciSet('network', name, { disabled: enable ? '0' : '1' });
+  await uciApplyRollback(95);
+}
+
 export async function deleteWireguardInterface(name) {
-  const netUci = (await uciGet('network'))?.values ?? {};
+  const [netUciRaw, fwUciRaw] = await Promise.all([
+    uciGet('network').catch(() => ({ values: {} })),
+    uciGet('firewall').catch(() => ({ values: {} }))
+  ]);
+  const netUci = netUciRaw?.values ?? {};
+  const fwUci = fwUciRaw?.values ?? {};
+
   for (const [secId, sec] of Object.entries(netUci)) {
     if (sec && sec['.type'] === `wireguard_${name}`) {
       await uciDelete('network', secId).catch(() => {});
     }
   }
   await uciDelete('network', name);
+
+  // Remove stale firewall zone references
+  for (const [zoneId, z] of Object.entries(fwUci)) {
+    if (!z || z['.type'] !== 'zone') continue;
+    const nets = Array.isArray(z.network) ? z.network : (z.network ? [z.network] : []);
+    if (nets.includes(name)) {
+      await uciSet('firewall', zoneId, { network: nets.filter((n) => n !== name) }).catch(() => {});
+    }
+  }
+
+  // If deleting the last WireGuard interface while VPN Kill-Switch is ON,
+  // re-enable lan -> wan forwarding so LAN clients are not left blackholed
+  const remainingWg = Object.entries(netUci).some(
+    ([secId, sec]) => secId !== name && sec && sec['.type'] === 'interface' && sec.proto === 'wireguard'
+  );
+  if (!remainingWg) {
+    for (const [fwdId, fwd] of Object.entries(fwUci)) {
+      if (
+        fwd &&
+        fwd['.type'] === 'forwarding' &&
+        fwd.src === 'lan' &&
+        fwd.dest === 'wan' &&
+        (fwd.enabled === '0' || fwd.enabled === 0)
+      ) {
+        await uciSet('firewall', fwdId, { enabled: '1' }).catch(() => {});
+      }
+    }
+  }
+
   await uciApply();
 }
 

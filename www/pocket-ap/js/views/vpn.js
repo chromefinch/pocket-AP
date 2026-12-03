@@ -1,7 +1,10 @@
 // VPN View — WireGuard (live peers + .conf importer), OpenVPN, and Tailscale management.
 
 import { esc, icon, fmtBytes } from '../utils/dom.js';
-import { importWireguardProfile, deleteWireguardInterface, setVpnKillSwitch } from '../api/openwrt.js';
+import {
+  importWireguardProfile, toggleWireguardInterface,
+  deleteWireguardInterface, setVpnKillSwitch
+} from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
 let activeTab = 'wireguard';
@@ -79,15 +82,19 @@ export const vpnView = {
                 <div class="card-header">
                   <div class="card-title">${icon('vpn')} Interface <code>${esc(wg.name)}</code></div>
                   <div style="display:flex; gap:8px; align-items:center;">
-                    <span class="pill ${wg.up ? 'good' : ''}">${wg.up ? 'UP' : 'DOWN'}</span>
+                    <span class="pill ${wg.up ? 'good' : wg.disabled ? '' : 'warn'}">${wg.up ? 'UP' : wg.disabled ? 'DISABLED' : 'DOWN'}</span>
+                    <button type="button" class="btn btn-sm ${wg.up || !wg.disabled ? '' : 'btn-primary'}" data-toggle-wg="${esc(wg.name)}" data-enable="${wg.disabled ? '1' : '0'}">
+                      ${wg.disabled ? 'Connect' : 'Disconnect'}
+                    </button>
                     <button type="button" class="btn btn-sm btn-danger" data-del-wg="${esc(wg.name)}">Delete</button>
                   </div>
                 </div>
                 <div class="card-body">
                   <div class="kv-box" style="margin-bottom:12px;">
-                    <div class="kv-row"><span class="kv-k">Tunnel Address</span><span class="kv-v">${esc(wg.addresses.join(', ') || '—')}</span></div>
-                    <div class="kv-row"><span class="kv-k">Public Key</span><span class="kv-v">${esc(wg.publicKey || '—')}</span></div>
-                    <div class="kv-row"><span class="kv-k">Listen Port</span><span class="kv-v">${esc(wg.listenPort || 'Auto')}</span></div>
+                    <div class="kv-row"><span class="kv-k">Tunnel Address</span><span class="kv-v mono">${esc(wg.addresses.join(', ') || '—')}</span></div>
+                    ${wg.dns?.length ? `<div class="kv-row"><span class="kv-k">Tunnel DNS</span><span class="kv-v mono">${esc(wg.dns.join(', '))}</span></div>` : ''}
+                    <div class="kv-row"><span class="kv-k">Public Key</span><span class="kv-v mono">${esc(wg.publicKey || '—')}</span></div>
+                    <div class="kv-row"><span class="kv-k">Listen Port</span><span class="kv-v mono">${esc(wg.listenPort || 'Auto')}</span></div>
                   </div>
                   ${wg.peers.length === 0 ? '<div class="hint">No peers configured.</div>' : `
                     <div class="table-wrap">
@@ -216,6 +223,24 @@ export const vpnView = {
       }
     });
 
+    container.querySelectorAll('[data-toggle-wg]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const name = btn.dataset.toggleWg;
+        const enable = btn.dataset.enable === '1';
+        btn.disabled = true;
+        btn.textContent = enable ? 'Connecting…' : 'Stopping…';
+        try {
+          await toggleWireguardInterface(name, enable);
+          openRollback(`${enable ? 'Connect' : 'Disconnect'} WireGuard (${name})`, 90);
+          setTimeout(refresh, 2000);
+        } catch (err) {
+          pushToast(err.message, 'crit');
+          btn.disabled = false;
+          btn.textContent = enable ? 'Connect' : 'Disconnect';
+        }
+      });
+    });
+
     container.querySelectorAll('[data-del-wg]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const name = btn.dataset.delWg;
@@ -231,5 +256,10 @@ export const vpnView = {
     });
   },
 
-  onUpdate() {}
+  onUpdate(container, state, ctx) {
+    // Refresh live WireGuard handshake & RX/TX counters without clobbering the Import form
+    if (activeTab === 'wireguard') {
+      this.render(container, state, ctx);
+    }
+  }
 };

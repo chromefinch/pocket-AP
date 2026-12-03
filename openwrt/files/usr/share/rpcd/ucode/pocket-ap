@@ -390,7 +390,11 @@ function readAghStatus() {
 	};
 }
 
+const ALLOWED_AGH_ACTIONS = ['setup', 'enable', 'disable'];
+
 function callAghHelper(action) {
+	if (!(action in ALLOWED_AGH_ACTIONS))
+		return { ok: false, error: 'Unsupported AdGuard Home action' };
 	if (!access('/usr/libexec/pocket-ap-adguard'))
 		return { ok: false, error: 'AdGuard Home helper unavailable' };
 	let fd = popen(`/usr/libexec/pocket-ap-adguard ${action} 2>/dev/null`);
@@ -575,6 +579,9 @@ function saveSwitchConfig(args) {
 }
 
 function callPortalHelper(args) {
+	if (type(args) != 'string') return null;
+	if (args != 'status' && args != 'probe' && args != 'stop' && !match(args, /^start [0-9]+$/))
+		return null;
 	if (!access('/usr/libexec/pocket-ap-portal')) return null;
 	let fd = popen(`/usr/libexec/pocket-ap-portal ${args} 2>/dev/null`);
 	if (!fd) return null;
@@ -1184,6 +1191,37 @@ let dnsmasqLogLastRead = 0;
 let aghIpCache = {};      // ip -> { dns: string, at: epochSec }
 let aghQueryLogLastRead = 0;
 let aghQueryLogOk = false;
+let ptrCircuitUntil = 0;
+let wgEndpointCache = {};
+let wgEndpointLastRead = 0;
+
+function getActiveWgEndpoints() {
+	let now = time();
+	if ((now - wgEndpointLastRead) < 15) return wgEndpointCache;
+	wgEndpointLastRead = now;
+	let eps = {};
+	let wg = readWireguardDump();
+	if (wg && wg.interfaces) {
+		for (let ifName in keys(wg.interfaces)) {
+			let peers = wg.interfaces[ifName]?.peers ?? [];
+			for (let p in peers) {
+				let ep = `${p.endpoint ?? ''}`;
+				if (!length(ep)) continue;
+				let m6 = match(ep, /^\[([^\]]+)\]:([0-9]+)$/);
+				let m4 = !m6 ? match(ep, /^([^:]+):([0-9]+)$/) : null;
+				let m = m6 ?? m4;
+				if (m) {
+					let host = m[1];
+					let port = m[2];
+					if (!eps[host]) eps[host] = {};
+					eps[host][port] = true;
+				}
+			}
+		}
+	}
+	wgEndpointCache = eps;
+	return eps;
+}
 
 function ipv4ToU32(ip) {
 	let m = match(ip, /^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/);
@@ -1343,7 +1381,7 @@ function prettifyDomainToApp(domain) {
 	return `${sld}.${tld}`;
 }
 
-function classifyDestination(ip, dnsName, portList, downBytes, upBytes) {
+function classifyDestination(ip, dnsName, portList, downBytes, upBytes, wgEndpoints) {
 	let d = lc(dnsName ?? '');
 	let hasPort = (p) => {
 		for (let item in portList) {
@@ -1367,6 +1405,15 @@ function classifyDestination(ip, dnsName, portList, downBytes, upBytes) {
 		}
 		return false;
 	};
+
+	// Match active WireGuard peer endpoints (supports custom ports like 51821)
+	if (wgEndpoints && wgEndpoints[ip]) {
+		for (let p in keys(wgEndpoints[ip])) {
+			if (hasExactPort(`${p}/udp`) || hasPort(p)) {
+				return { app: 'WireGuard VPN', category: 'VPN' };
+			}
+		}
+	}
 
 	// Explicit app port ranges (takes precedence over residential ISP PTR names)
 	if (hasPortRange(32400, 32409)) {
@@ -1413,7 +1460,7 @@ function classifyDestination(ip, dnsName, portList, downBytes, upBytes) {
 	if (isPrivateIp(ip)) return { app: 'Local / Private', category: 'Local' };
 	if (hasPort('53') || hasPort('853')) return { app: length(d) ? prettifyDomainToApp(d) : 'DNS', category: 'DNS' };
 	if (hasPort('123')) return { app: 'NTP Time', category: 'System' };
-	if (hasPort('51820') || hasPort('41641') || hasPort('1194')) return { app: 'VPN Tunnel', category: 'VPN' };
+	if (hasPort('51820') || hasPort('51821') || hasPort('41641') || hasPort('1194')) return { app: 'VPN Tunnel', category: 'VPN' };
 	if (hasPort('22')) return { app: length(d) ? prettifyDomainToApp(d) : 'SSH', category: 'Remote' };
 
 	if (length(d)) {
@@ -1544,14 +1591,19 @@ function resolvePtrCached(ip, allowLookup) {
 		let ttl = length(cached.dns) ? 900 : 300;
 		if ((now - cached.at) < ttl) return { dns: cached.dns, queried: false };
 	}
-	if (!allowLookup) return { dns: '', queried: false };
+	if (!allowLookup || now < ptrCircuitUntil) return { dns: '', queried: false };
 
 	let nsBin = access('/usr/bin/nslookup') ? '/usr/bin/nslookup' : (access('/bin/nslookup') ? '/bin/nslookup' : null);
 	if (!nsBin || !validHost(ip)) return { dns: '', queried: false };
 
-	let fd = popen(`${nsBin} ${shellquote(ip)} 2>/dev/null`);
+	let t0 = time();
+	let fd = popen(`${nsBin} -timeout=1 ${shellquote(ip)} 2>/dev/null`);
 	let raw = fd ? (fd.read('all') ?? '') : '';
 	if (fd) fd.close();
+	let t1 = time();
+	if ((t1 - t0) >= 2) {
+		ptrCircuitUntil = t1 + 30;
+	}
 
 	let found = '';
 	for (let line in split(raw, '\n')) {
@@ -1692,7 +1744,9 @@ function readDestinations(args) {
 
 	// Return enough top raw IPs so frontend can accurately group by App/DNS and slice Top X
 	let outCap = limit < 50 ? 50 : limit;
-	let ptrLookupsRemaining = 4; // Keep every ubus call snappy (<80ms worst-case)
+	let portalActive = !!access('/tmp/pocket-ap-portal.state');
+	let ptrLookupsRemaining = (portalActive || now < ptrCircuitUntil) ? 0 : 2;
+	let wgEndpoints = getActiveWgEndpoints();
 	let out = [];
 
 	for (let i = 0; i < length(filtered) && i < outCap; i++) {
@@ -1710,7 +1764,10 @@ function readDestinations(args) {
 			dnsSource = 'dnsmasq';
 		} else if (!e.is_private) {
 			let ptr = resolvePtrCached(e.ip, ptrLookupsRemaining > 0);
-			if (ptr.queried) ptrLookupsRemaining--;
+			if (ptr.queried) {
+				ptrLookupsRemaining--;
+				if (time() < ptrCircuitUntil) ptrLookupsRemaining = 0;
+			}
 			if (length(ptr.dns)) {
 				dnsName = ptr.dns;
 				dnsSource = 'ptr';
@@ -1719,7 +1776,7 @@ function readDestinations(args) {
 
 		let portList = slice(keys(e.ports), 0, 4);
 		let clientList = slice(keys(e.clients), 0, 6);
-		let cls = classifyDestination(e.ip, dnsName, portList, e.down_bytes, e.up_bytes);
+		let cls = classifyDestination(e.ip, dnsName, portList, e.down_bytes, e.up_bytes, wgEndpoints);
 
 		push(out, {
 			ip: e.ip,
@@ -1780,7 +1837,7 @@ function resetDestinations() {
 					else if (repBytes == null) repBytes = b;
 				}
 			}
-			if (!origDst) continue;
+			if (!origDst || isIgnoredDestIp(origDst)) continue;
 			let fKey = `${proto}|${origSrc ?? ''}|${origSport}|${origDst}|${origDport}`;
 			destFlows[fKey] = { up: origBytes ?? 0, down: repBytes ?? 0 };
 		}

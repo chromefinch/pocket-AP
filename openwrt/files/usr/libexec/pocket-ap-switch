@@ -115,6 +115,9 @@ do_wireguard() {
 	fi
 
 	if [ "$WANT" = "on" ]; then
+		uci -q set "network.${IFACE}.disabled=0"
+		uci -q commit network
+		ubus call network reload >/dev/null 2>&1 || true
 		ifup "$IFACE" >/dev/null 2>&1 || true
 		[ "$SW_KILLSWITCH" = "true" ] && set_killswitch_fw 1
 		logger -t pocket-ap-switch "WireGuard ($IFACE) enabled via hardware switch"
@@ -122,6 +125,9 @@ do_wireguard() {
 	else
 		[ "$SW_KILLSWITCH" = "true" ] && set_killswitch_fw 0
 		ifdown "$IFACE" >/dev/null 2>&1 || true
+		uci -q set "network.${IFACE}.disabled=1"
+		uci -q commit network
+		ubus call network reload >/dev/null 2>&1 || true
 		logger -t pocket-ap-switch "WireGuard ($IFACE) disabled via hardware switch"
 		record_event "$WANT" "vpn_wireguard" "WireGuard ($IFACE) stopped"
 	fi

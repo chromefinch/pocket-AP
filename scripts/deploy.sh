@@ -86,6 +86,17 @@ rssh '
     fi
   fi
 
+  if [ ! -x /usr/bin/wg ] || [ ! -f /lib/netifd/proto/wireguard.sh ]; then
+    echo "==> Installing WireGuard (kmod-wireguard, wireguard-tools, luci-proto-wireguard)..."
+    if [ -x /usr/bin/apk ]; then
+      apk update && apk add kmod-wireguard wireguard-tools luci-proto-wireguard || echo "WARN: apk add wireguard failed (offline?)"
+    elif [ -x /bin/opkg ]; then
+      opkg update && opkg install kmod-wireguard wireguard-tools luci-proto-wireguard || echo "WARN: opkg install wireguard failed (offline?)"
+    fi
+    modprobe wireguard 2>/dev/null || true
+    echo "==> WireGuard packages freshly installed. Reboot the router once (or run /etc/init.d/network restart) so netifd registers the wireguard protocol handler."
+  fi
+
   if [ ! -x /usr/bin/AdGuardHome ]; then
     echo "==> Installing AdGuard Home..."
     if [ -x /usr/bin/apk ]; then

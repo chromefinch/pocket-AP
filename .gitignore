@@ -1,1 +1,8 @@
 .DS_Store
+*.conf
+*.key
+*.pem
+*.bak
+*.swp
+*.log
+__pycache__/

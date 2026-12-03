@@ -15,7 +15,7 @@ define Package/pocket-ap
   CATEGORY:=LuCI
   SUBMENU:=1. Collections
   TITLE:=Pocket-AP travel router web interface for OpenWrt
-  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome +ucode-mod-socket
+  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome +ucode-mod-socket +kmod-wireguard +wireguard-tools +luci-proto-wireguard
   PKGARCH:=all
 endef
 

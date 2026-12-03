@@ -28,6 +28,65 @@ json_escape() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\r\n'
 }
 
+sanitize_url() {
+	_u="$(printf '%s' "$1" | tr -cd 'A-Za-z0-9._~:/?#@!&*+,;=%-')"
+	case "$_u" in
+		http://*|https://*) printf '%s' "$_u" ;;
+		*) printf '' ;;
+	esac
+}
+
+sanitize_kv_val() {
+	printf '%s' "$1" | tr -d "\r\n'"
+}
+
+read_kv() {
+	_file="$1"
+	_key="$2"
+	_default="${3:-}"
+	[ -r "$_file" ] || { printf '%s' "$_default"; return; }
+	_line="$(grep "^${_key}=" "$_file" 2>/dev/null | head -n 1 || true)"
+	[ -n "$_line" ] || { printf '%s' "$_default"; return; }
+	_val="${_line#*=}"
+	case "$_val" in
+		\'*\') _val="${_val#\'}"; _val="${_val%\'}" ;;
+		\"*\") _val="${_val#\"}"; _val="${_val%\"}" ;;
+	esac
+	printf '%s' "$_val"
+}
+
+load_state() {
+	STARTED_AT="$(read_kv "$STATE_FILE" STARTED_AT 0)"
+	EXPIRES_AT="$(read_kv "$STATE_FILE" EXPIRES_AT 0)"
+	ORIG_REBIND="$(read_kv "$STATE_FILE" ORIG_REBIND 1)"
+	ORIG_NORESOLV="$(read_kv "$STATE_FILE" ORIG_NORESOLV 0)"
+	ORIG_SERVERS="$(read_kv "$STATE_FILE" ORIG_SERVERS "")"
+	ORIG_ADBLOCK="$(read_kv "$STATE_FILE" ORIG_ADBLOCK 0)"
+	ORIG_KILLSWITCH="$(read_kv "$STATE_FILE" ORIG_KILLSWITCH 0)"
+	LAN_WAN_IDX="$(read_kv "$STATE_FILE" LAN_WAN_IDX "")"
+	ORIG_DEF_ROUTE="$(read_kv "$STATE_FILE" ORIG_DEF_ROUTE "")"
+	ROUTE_SWITCHED="$(read_kv "$STATE_FILE" ROUTE_SWITCHED 0)"
+	ADDED_DNS_ROUTES="$(read_kv "$STATE_FILE" ADDED_DNS_ROUTES "")"
+	case "$STARTED_AT" in ''|*[!0-9]*) STARTED_AT=0 ;; esac
+	case "$EXPIRES_AT" in ''|*[!0-9]*) EXPIRES_AT=0 ;; esac
+}
+
+load_probe() {
+	PROBE_AT="$(read_kv "$PROBE_FILE" PROBE_AT 0)"
+	PROBE_ONLINE="$(read_kv "$PROBE_FILE" PROBE_ONLINE false)"
+	PROBE_DETECTED="$(read_kv "$PROBE_FILE" PROBE_DETECTED false)"
+	PROBE_URL="$(sanitize_url "$(read_kv "$PROBE_FILE" PROBE_URL "")")"
+	case "$PROBE_AT" in ''|*[!0-9]*) PROBE_AT=0 ;; esac
+	[ "$PROBE_ONLINE" = "true" ] || PROBE_ONLINE="false"
+	[ "$PROBE_DETECTED" = "true" ] || PROBE_DETECTED="false"
+}
+
+load_last() {
+	LAST_RESTORED_AT="$(read_kv "$LAST_FILE" LAST_RESTORED_AT 0)"
+	LAST_REASON="$(read_kv "$LAST_FILE" LAST_REASON "")"
+	case "$LAST_RESTORED_AT" in ''|*[!0-9]*) LAST_RESTORED_AT=0 ;; esac
+}
+
 get_wwan_info() {
 	WWAN_JSON="$(ubus call network.interface.wwan status 2>/dev/null || echo '{}')"
 	WWAN_UP="$(printf '%s' "$WWAN_JSON" | jsonfilter -e '@.up' 2>/dev/null || echo 'false')"
@@ -64,6 +123,8 @@ probe_portal() {
 		PORTAL_URL="$(printf '%s\n' "$OUT" | sed -nE 's/.*url=(https?:\/\/[^[:space:]"'\''<>]+).*/\1/ip' | head -n 1)"
 	fi
 
+	PORTAL_URL="$(sanitize_url "$PORTAL_URL")"
+
 	DETECTED="false"
 	if [ "$ONLINE" = "false" ] && { [ -n "$PORTAL_URL" ] || [ "$RC" -eq 0 ]; }; then
 		DETECTED="true"
@@ -74,7 +135,7 @@ probe_portal() {
 PROBE_AT=$NOW
 PROBE_ONLINE=$ONLINE
 PROBE_DETECTED=$DETECTED
-PROBE_URL="$(json_escape "$PORTAL_URL")"
+PROBE_URL='$PORTAL_URL'
 EOF
 }
 
@@ -129,24 +190,24 @@ cmd_start() {
 		cat > "$STATE_FILE" <<EOF
 STARTED_AT=$(date +%s)
 EXPIRES_AT=$(( $(date +%s) + TIMEOUT ))
-ORIG_REBIND='$ORIG_REBIND'
-ORIG_NORESOLV='$ORIG_NORESOLV'
-ORIG_SERVERS='$ORIG_SERVERS'
-ORIG_ADBLOCK='$ORIG_ADBLOCK'
-ORIG_KILLSWITCH='$ORIG_KILLSWITCH'
-LAN_WAN_IDX='$LAN_WAN_IDX'
-ORIG_DEF_ROUTE='$ORIG_DEF_ROUTE'
+ORIG_REBIND='$(sanitize_kv_val "$ORIG_REBIND")'
+ORIG_NORESOLV='$(sanitize_kv_val "$ORIG_NORESOLV")'
+ORIG_SERVERS='$(sanitize_kv_val "$ORIG_SERVERS")'
+ORIG_ADBLOCK='$(sanitize_kv_val "$ORIG_ADBLOCK")'
+ORIG_KILLSWITCH='$(sanitize_kv_val "$ORIG_KILLSWITCH")'
+LAN_WAN_IDX='$(sanitize_kv_val "$LAN_WAN_IDX")'
+ORIG_DEF_ROUTE='$(sanitize_kv_val "$ORIG_DEF_ROUTE")'
 ROUTE_SWITCHED='$ROUTE_SWITCHED'
 ADDED_DNS_ROUTES=''
 EOF
 	else
 		# Extend expiration timer on existing active session
-		. "$STATE_FILE"
+		load_state
 		EXPIRES_AT=$(( $(date +%s) + TIMEOUT ))
 		sed -i "s/^EXPIRES_AT=.*/EXPIRES_AT=$EXPIRES_AT/" "$STATE_FILE"
 	fi
 
-	. "$STATE_FILE"
+	load_state
 
 	# 1. Temporarily relax DNS rebind protection, noresolv & AdGuard Home / custom upstream forwarders
 	uci -q set dhcp.@dnsmasq[0].rebind_protection='0'
@@ -228,7 +289,7 @@ cmd_restore() {
 	rm -f "$PORTAL_CONF"
 
 	if [ -f "$STATE_FILE" ]; then
-		. "$STATE_FILE"
+		load_state
 
 		# 1. Restore DNS rebind protection, noresolv & original upstream forwarders (including AdGuard Home 127.0.0.1#5353)
 		uci -q set "dhcp.@dnsmasq[0].rebind_protection=${ORIG_REBIND:-1}"
@@ -261,9 +322,10 @@ cmd_restore() {
 		/etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
 	fi
 
+	CLEAN_REASON="$(printf '%s' "$REASON" | tr -cd 'A-Za-z0-9._ -')"
 	cat > "$LAST_FILE" <<EOF
 LAST_RESTORED_AT=$(date +%s)
-LAST_REASON="$(json_escape "$REASON")"
+LAST_REASON='$CLEAN_REASON'
 EOF
 
 	[ "$REASON" = "connected" ] || rm -f "$PROBE_FILE"
@@ -275,14 +337,14 @@ cmd_watch() {
 	while [ -f "$STATE_FILE" ]; do
 		sleep 5
 		[ -f "$STATE_FILE" ] || exit 0
-		. "$STATE_FILE"
+		load_state
 		NOW="$(date +%s)"
 		if [ "$NOW" -ge "${EXPIRES_AT:-0}" ]; then
 			cmd_restore "timeout" >/dev/null 2>&1
 			exit 0
 		fi
 		probe_portal
-		. "$PROBE_FILE"
+		load_probe
 		if [ "${PROBE_ONLINE:-false}" = "true" ]; then
 			STREAK=$((STREAK + 1))
 			if [ "$STREAK" -ge 2 ]; then
@@ -307,7 +369,7 @@ cmd_status() {
 	ROUTE_SWITCHED="0"
 
 	if [ -f "$STATE_FILE" ]; then
-		. "$STATE_FILE"
+		load_state
 		ACTIVE="true"
 		REMAINING=$(( ${EXPIRES_AT:-0} - NOW ))
 		[ "$REMAINING" -lt 0 ] && REMAINING=0
@@ -318,13 +380,13 @@ cmd_status() {
 	PROBE_DETECTED="false"
 	PROBE_URL=""
 	if [ -f "$PROBE_FILE" ]; then
-		. "$PROBE_FILE"
+		load_probe
 	fi
 
 	LAST_RESTORED_AT=0
 	LAST_REASON=""
 	if [ -f "$LAST_FILE" ]; then
-		. "$LAST_FILE"
+		load_last
 	fi
 
 	printf '{"active":%s,"started_at":%s,"expires_at":%s,"remaining_sec":%s,"wwan_up":%s,"wwan_dev":"%s","wwan_gw":"%s","wwan_dns":"%s","wwan_search":"%s","online":%s,"portal_detected":%s,"portal_url":"%s","probe_at":%s,"adblock_paused":%s,"killswitch_paused":%s,"route_switched":%s,"last_restored_at":%s,"last_reason":"%s"}\n' \
