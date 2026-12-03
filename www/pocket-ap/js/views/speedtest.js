@@ -49,9 +49,9 @@ export const speedtestView = {
 
           <iframe
             id="ost-frame"
+            class="ost-frame"
             src="/speedtest/"
             title="OpenSpeedTest — ${esc(routerName)}"
-            style="width:100%; height:640px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface-alt); display:block;"
           ></iframe>
         </div>
         <div class="card-footer">

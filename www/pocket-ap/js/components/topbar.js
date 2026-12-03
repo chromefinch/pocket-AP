@@ -17,28 +17,28 @@ export function renderTopbar(state) {
       <div class="topbar-left">
         <a href="#dashboard" class="navbar-brand" data-nav="dashboard">
           <span class="brand-badge">${icon('hotspot')}</span>
-          <span>Pocket-AP</span>
+          <span class="navbar-brand-text">Pocket-AP</span>
         </a>
-        <button class="btn btn-ghost btn-icon" data-action="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">
+        <button class="btn btn-ghost btn-icon topbar-menu-btn" data-action="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar">
           ${icon('menu')}
         </button>
-        ${host ? `<span class="pill">${esc(host)}</span>` : ''}
+        ${host ? `<span class="pill topbar-host-pill">${esc(host)}</span>` : ''}
         ${pending > 0 ? `
-          <span class="pill warn" title="Uncommitted UCI changes detected (e.g. from LuCI)">
-            ${icon('alert', 'icon-sm')} ${pending} pending UCI
+          <span class="pill warn topbar-uci-pill" title="Uncommitted UCI changes detected (e.g. from LuCI)">
+            ${icon('alert', 'icon-sm')} <span>${pending}</span><span class="topbar-btn-label"> pending UCI</span>
           </span>
         ` : ''}
       </div>
 
       <div class="topbar-right">
-        <button class="btn btn-sm" data-action="refresh" ${state.loading ? 'disabled' : ''} title="Sync live state from OpenWrt">
+        <button class="btn btn-sm" data-action="refresh" ${state.loading ? 'disabled' : ''} title="Sync live state from OpenWrt" aria-label="Sync">
           ${icon('refresh', 'icon-sm')}
-          <span>${state.loading ? 'Syncing…' : 'Sync'}</span>
+          <span class="topbar-btn-label">${state.loading ? 'Syncing…' : 'Sync'}</span>
         </button>
 
-        <button class="btn btn-sm ${state.route === 'luci' ? 'btn-primary' : ''}" data-nav="luci" title="Open LuCI Advanced Settings">
+        <button class="btn btn-sm topbar-luci-btn ${state.route === 'luci' ? 'btn-primary' : ''}" data-nav="luci" title="Open LuCI Advanced Settings" aria-label="LuCI">
           ${icon('sliders', 'icon-sm')}
-          <span>LuCI</span>
+          <span class="topbar-btn-label">LuCI</span>
         </button>
 
         <select class="topbar-theme-select" data-action="select-theme" title="Switch color theme" aria-label="Color theme">
@@ -53,13 +53,13 @@ export function renderTopbar(state) {
           </optgroup>
         </select>
 
-        <label class="switch" title="Quick Toggle Light / Dark" style="margin:0 2px;">
+        <label class="switch topbar-dark-switch" title="Quick Toggle Light / Dark" style="margin:0 2px;">
           <input type="checkbox" data-action="toggle-dark" ${isDark ? 'checked' : ''}>
           <span class="switch-track"></span>
           ${icon(isDark ? 'sun' : 'moon', 'icon-sm')}
         </label>
 
-        <button class="btn btn-sm btn-ghost" data-action="logout" title="Sign out (${esc(state.auth.username || 'root')})">
+        <button class="btn btn-sm btn-ghost" data-action="logout" title="Sign out (${esc(state.auth.username || 'root')})" aria-label="Sign out">
           ${icon('logout', 'icon-sm')}
         </button>
       </div>

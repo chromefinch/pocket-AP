@@ -782,6 +782,37 @@ export async function saveHotspotRadio(radio, form) {
   let adjustedChannel = null;
   let adjustedHtmode = null;
   let inheritedCountry = null;
+  let adjustedFor160 = false;
+
+  if (!country && (!radio.country || radio.country === '00')) {
+    const fb = resolveFallbackCountry(wUci, liveWireless);
+    if (fb) {
+      country = fb;
+      inheritedCountry = fb;
+    }
+  }
+
+  // 5 GHz regulatory width guard: UNII-3 (Ch 149-161) is max 80 MHz, Ch 165 is 20 MHz only.
+  // If user explicitly requests 160 MHz while on Ch 149-165, move to Ch 36 (160 MHz UNII-1+2A)
+  // so hostapd starts cleanly instead of rejecting the config.
+  if (enabled && !radioHasEnabledSta && radio.band === '5' && channel !== 'auto') {
+    const chNum = Number(channel);
+    const reqW = htmodeWidthMhz(htmode);
+    if (reqW >= 160 && Number.isFinite(chNum) && chNum >= 149) {
+      channel = '36';
+      adjustedChannel = '36';
+      adjustedFor160 = true;
+    } else if (Number.isFinite(chNum) && chNum >= 165 && reqW > 20) {
+      const supported = radio.supportedHtmodes?.length
+        ? radio.supportedHtmodes
+        : (liveWireless?.[radio.id]?.iwinfo?.htmodes ?? []);
+      const safeHt = pickCompatibleHtmode(htmode, supported, radio.band, 20, chNum);
+      if (safeHt && safeHt !== htmode) {
+        htmode = safeHt;
+        adjustedHtmode = safeHt;
+      }
+    }
+  }
 
   if (enabled && radioHasEnabledSta) {
     const staInfo = radio.staOnRadio || {};
@@ -800,13 +831,6 @@ export async function saveHotspotRadio(radio, form) {
       if (htmodeWidthMhz(htmode) > htmodeWidthMhz(safeHt)) {
         htmode = safeHt;
         adjustedHtmode = safeHt;
-      }
-    }
-    if (!country && (!radio.country || radio.country === '00')) {
-      const fb = resolveFallbackCountry(wUci, liveWireless);
-      if (fb) {
-        country = fb;
-        inheritedCountry = fb;
       }
     }
   }
@@ -845,7 +869,17 @@ export async function saveHotspotRadio(radio, form) {
     await uciAdd('wireless', 'wifi-iface', `default_${radio.id}`, ifaceValues);
   }
 
-  await uciApplyRollback(95);
+  // 160 MHz and DFS channels (52-144) require a mandatory 60s FCC/ETSI radar CAC check
+  // (+ ~17s if channel=auto ACS), during which the 5 GHz AP is offline. Extend the rollback
+  // timeout to 185s so clients can reconnect and confirm without timing out!
+  const needsDfsCac = !!(
+    enabled &&
+    radio.band === '5' &&
+    (htmodeWidthMhz(htmode) >= 160 || isDfsChannel(channel))
+  );
+  const rollbackSec = needsDfsCac ? 180 : 90;
+
+  await uciApplyRollback(rollbackSec + 5);
 
   // Runtime-only nudge (safe during rollback) to guard against OpenWrt 25.12 hostapd BSS-reload desync
   if (enabled && radioHasEnabledSta) {
@@ -857,7 +891,10 @@ export async function saveHotspotRadio(radio, form) {
     sharedWithSta: enabled && radioHasEnabledSta,
     adjustedChannel,
     adjustedHtmode,
-    inheritedCountry
+    adjustedFor160,
+    inheritedCountry,
+    needsDfsCac,
+    rollbackSec
   };
 }
 

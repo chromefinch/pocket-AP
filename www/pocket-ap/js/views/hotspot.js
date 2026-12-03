@@ -17,7 +17,7 @@ const ENC_OPTIONS = [
 
 function channelsForBand(band, current) {
   const list = band === '5'
-    ? ['auto', '36', '40', '44', '48', '149', '153', '157', '161', '165']
+    ? ['auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '149', '153', '157', '161', '165']
     : band === '6'
       ? ['auto', '1', '5', '9', '13', '17', '21']
       : ['auto', '1', '6', '11', '2', '3', '4', '5', '7', '8', '9', '10'];
@@ -25,9 +25,98 @@ function channelsForBand(band, current) {
   return list;
 }
 
+function channelRegulatoryNote(band, ch) {
+  if (band !== '5' || ch === 'auto') return '';
+  const n = Number(ch);
+  if (!Number.isFinite(n)) return '';
+  if (n >= 52 && n <= 128) return ' · DFS (160 MHz OK)';
+  if (n >= 132 && n <= 144) return ' · DFS';
+  if (n >= 36 && n <= 48) return ' · 160 MHz uses DFS';
+  if (n >= 149 && n <= 161) return ' · Max 80 MHz';
+  if (n >= 165) return ' · 20 MHz only';
+  return '';
+}
+
+const HTMODE_META = {
+  HE160: { std: 'Wi-Fi 6 (802.11ax)', width: 160, phy2x2: '~2,402 Mbps', note: 'Max throughput; spans DFS radar channels (60s startup wait)' },
+  HE80:  { std: 'Wi-Fi 6 (802.11ax)', width: 80,  phy2x2: '~1,201 Mbps', note: 'Recommended for 5 GHz — fast, stable, no DFS wait on Ch 36–48 / 149–161' },
+  HE40:  { std: 'Wi-Fi 6 (802.11ax)', width: 40,  phy2x2: '~574 Mbps',   note: 'Good balance of speed & low interference in busy hotels' },
+  HE20:  { std: 'Wi-Fi 6 (802.11ax)', width: 20,  phy2x2: '~286 Mbps',   note: 'Best range & reliability in congested RF (recommended for 2.4 GHz)' },
+  VHT160:{ std: 'Wi-Fi 5 (802.11ac)', width: 160, phy2x2: '~1,733 Mbps', note: 'Legacy Wi-Fi 5 160 MHz; spans DFS radar channels' },
+  VHT80: { std: 'Wi-Fi 5 (802.11ac)', width: 80,  phy2x2: '~867 Mbps',   note: 'Legacy 5 GHz mode — use only if an older client dislikes Wi-Fi 6 (HE)' },
+  VHT40: { std: 'Wi-Fi 5 (802.11ac)', width: 40,  phy2x2: '~400 Mbps',   note: 'Legacy 5 GHz 40 MHz compatibility mode' },
+  VHT20: { std: 'Wi-Fi 5 (802.11ac)', width: 20,  phy2x2: '~173 Mbps',   note: 'Legacy 5 GHz 20 MHz compatibility mode' },
+  HT40:  { std: 'Wi-Fi 4 (802.11n)',  width: 40,  phy2x2: '~300 Mbps',   note: 'Legacy 2.4 GHz bonded channel (often crowds neighbors)' },
+  HT20:  { std: 'Wi-Fi 4 (802.11n)',  width: 20,  phy2x2: '~144 Mbps',   note: 'Legacy 2.4 GHz compatibility mode' }
+};
+
+function htmodeOptionLabel(m) {
+  const info = HTMODE_META[m];
+  if (!info) return m;
+  const gen = m.startsWith('HE') ? 'Wi-Fi 6' : m.startsWith('VHT') ? 'Wi-Fi 5' : m.startsWith('EHT') ? 'Wi-Fi 7' : 'Wi-Fi 4';
+  const tag = m === 'HE80' ? ' · Recommended' : m === 'HE160' ? ' · Max Speed / DFS' : '';
+  return `${m} — ${gen} (${info.width} MHz, ${info.phy2x2}${tag})`;
+}
+
+function renderModeGuidanceHtml(band, htmode, channel) {
+  const info = HTMODE_META[htmode] || {
+    std: htmode?.startsWith('HE') ? 'Wi-Fi 6 (802.11ax)' : htmode?.startsWith('VHT') ? 'Wi-Fi 5 (802.11ac)' : 'Wi-Fi 4 (802.11n)',
+    width: Number((htmode || '').match(/\d+/)?.[0] || 20),
+    phy2x2: '',
+    note: ''
+  };
+  const chNum = channel === 'auto' ? null : Number(channel);
+  const is160 = info.width >= 160;
+  const isDfsCh = chNum != null && chNum >= 52 && chNum <= 144;
+  const bad160Ch = band === '5' && is160 && chNum != null && chNum >= 149;
+  const bad165Width = band === '5' && chNum != null && chNum >= 165 && info.width > 20;
+  const willUseDfs = band === '5' && (is160 || isDfsCh);
+
+  let warnHtml = '';
+  if (bad160Ch) {
+    warnHtml = `
+      <div class="banner warn" style="margin:8px 0 0; padding:9px 11px; font-size:0.8rem;">
+        ${icon('alert')}
+        <div style="flex:1;">
+          <strong>Ch ${esc(channel)} cannot run 160 MHz</strong> (US/FCC channels 149–161 max out at 80 MHz). On Save, Pocket-AP will switch to <strong>Ch 36</strong> (or pick Ch 36–64 / 100–128 now).
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" id="hs-fix-160-ch">Use Ch 36</button>
+      </div>
+    `;
+  } else if (bad165Width) {
+    warnHtml = `
+      <div class="banner warn" style="margin:8px 0 0; padding:9px 11px; font-size:0.8rem;">
+        ${icon('alert')}
+        <div><strong>Ch 165 only supports 20 MHz.</strong> Saving will cap width to 20 MHz, or choose Ch 36–48 / 149–161 for 80 MHz.</div>
+      </div>
+    `;
+  } else if (willUseDfs) {
+    warnHtml = `
+      <div class="banner info" style="margin:8px 0 0; padding:9px 11px; font-size:0.8rem;">
+        ${icon('alert')}
+        <div>
+          <strong>DFS Radar Check (~60s startup wait):</strong> ${is160 ? '160 MHz spans radar-protected DFS channels (36–64 or 100–128).' : `Channel ${esc(channel)} is a DFS channel.`}
+          The 5 GHz AP will stay off the air for ~60s${channel === 'auto' ? ' (+ ~15s Auto scan; pick Ch 36 or Ch 100 for faster startup)' : ''} while scanning for radar before clients reconnect. Rollback safety timer automatically extends to <strong>180s</strong>.
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="mode-info-box">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
+        <span><strong>${esc(htmode)}</strong> · ${esc(info.std)}</span>
+        ${info.phy2x2 ? `<span class="pill accent">2×2 Max PHY: ${esc(info.phy2x2)}</span>` : ''}
+      </div>
+      ${info.note ? `<div class="hint" style="margin-top:3px;">${esc(info.note)}</div>` : ''}
+      ${warnHtml}
+    </div>
+  `;
+}
+
 function htmodesForBand(band, current) {
   const list = band === '5'
-    ? ['HE80', 'HE40', 'HE20', 'HE160', 'VHT80', 'VHT40', 'VHT20']
+    ? ['HE80', 'HE160', 'HE40', 'HE20', 'VHT80', 'VHT40', 'VHT20']
     : ['HE20', 'HE40', 'HT20', 'HT40'];
   if (current && !list.includes(current)) list.unshift(current);
   return list;
@@ -243,7 +332,7 @@ export const hotspotView = {
                 <div class="card-title">${icon('hotspot')} ${esc(rad.bandLabel)} (${esc(rad.id)})</div>
                 <span class="pill ${st.cls}">${esc(st.text)}</span>
               </div>
-              <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; gap:12px;">
+              <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
                 <div>
                   <div style="font-weight:700; font-size:1rem;">${esc(rad.ssid || '(No SSID)')}</div>
                   <div class="hint">
@@ -379,7 +468,7 @@ export const hotspotView = {
                         const recCh = surveyCache[r.id]?.recommended?.channel;
                         const extra = sv
                           ? ` — ${sv.busyPct != null ? `avg ${Math.round(sv.busyPct)}%` : `score ${sv.score}`}${sv.peakBusyPct != null && sv.peakBusyPct > (sv.busyPct ?? 0) + 4 ? `/pk ${Math.round(sv.peakBusyPct)}%` : ''}, ${sv.apCount} AP${sv.apCount === 1 ? '' : 's'}${recCh === sv.channel ? ' ★ Best' : ''}`
-                          : '';
+                          : channelRegulatoryNote(r.band, ch);
                         return `<option value="${esc(ch)}" ${String(effectiveCh) === String(ch) ? 'selected' : ''}>${ch === 'auto' ? 'Auto' : `Channel ${ch}${extra}`}</option>`;
                       }).join('')}
                     </select>
@@ -389,17 +478,45 @@ export const hotspotView = {
                   </div>
                 </div>
                 <div class="field">
-                  <label for="hs-ht">Channel Width (HT/HE Mode)</label>
+                  <label for="hs-ht">Wi-Fi Standard &amp; Channel Width (HE / VHT / HT)</label>
                   <select id="hs-ht" name="htmode">
-                    ${htmodesForBand(r.band, r.htmode).map((m) => `<option value="${esc(m)}" ${r.htmode === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+                    ${htmodesForBand(r.band, r.htmode).map((m) => `<option value="${esc(m)}" ${r.htmode === m ? 'selected' : ''}>${esc(htmodeOptionLabel(m))}</option>`).join('')}
                   </select>
                 </div>
                 <div class="field">
                   <label for="hs-country">Country Code (Regulatory Domain)</label>
                   <input id="hs-country" name="country" type="text" maxlength="2" value="${esc(r.country === '00' ? '' : r.country)}" placeholder="e.g. US, GB, DE, JP">
-                  <div class="hint">Set your current country so legal 5 GHz channels unlock properly.</div>
+                  <div class="hint">Set your current country so legal 5 GHz &amp; 160 MHz DFS channels unlock properly.</div>
                 </div>
               </div>
+
+              <div id="hs-mode-info" style="margin-top:10px;">
+                ${renderModeGuidanceHtml(r.band, r.htmode, pendingChannelPick[r.id] || r.channel)}
+              </div>
+
+              <details class="mode-guide-details" style="margin-top:10px;">
+                <summary>What do HE, VHT, HT &amp; Channel Widths (20–160 MHz) mean?</summary>
+                <div class="mode-guide-body">
+                  <div class="mode-guide-grid">
+                    <div>
+                      <strong>HE (High Efficiency · Wi-Fi 6 / 802.11ax)</strong>
+                      <p class="hint">Best choice for GL-MT3000. Supports OFDMA, 1024-QAM, lower latency, and better phone battery life — while remaining 100% backward-compatible with older Wi-Fi 5/4 devices.</p>
+                    </div>
+                    <div>
+                      <strong>VHT (Very High Throughput · Wi-Fi 5 / 802.11ac)</strong>
+                      <p class="hint">5 GHz legacy standard (256-QAM). Only needed if an older Wi-Fi 5 client has driver bugs with Wi-Fi 6 (HE) beacons.</p>
+                    </div>
+                    <div>
+                      <strong>HT (High Throughput · Wi-Fi 4 / 802.11n)</strong>
+                      <p class="hint">Older 2.4 GHz / 5 GHz standard (20/40 MHz max). Use only for very old IoT devices if needed.</p>
+                    </div>
+                    <div>
+                      <strong>Channel Widths &amp; 160 MHz DFS Rules</strong>
+                      <p class="hint">Wider channels double peak speed (<code>20→40→80→160 MHz</code>), but occupy more spectrum. In US/FCC 5 GHz, <strong>HE160</strong> only works on <strong>Ch 36–64</strong> or <strong>Ch 100–128</strong> (never Ch 149–165) and requires a mandatory <strong>60-second DFS radar check</strong> before the AP comes online.</p>
+                    </div>
+                  </div>
+                </div>
+              </details>
             </div>
 
             <div style="display:${activeTab === 'advanced' ? 'block' : 'none'}">
@@ -581,6 +698,24 @@ export const hotspotView = {
       }
     });
 
+    // Live HE/VHT/HT & 160 MHz DFS guidance updater
+    const syncModeGuidance = () => {
+      const box = container.querySelector('#hs-mode-info');
+      const chEl = container.querySelector('#hs-ch');
+      const htEl = container.querySelector('#hs-ht');
+      if (!box || !chEl || !htEl) return;
+      box.innerHTML = renderModeGuidanceHtml(r.band, htEl.value, chEl.value);
+      box.querySelector('#hs-fix-160-ch')?.addEventListener('click', () => {
+        chEl.value = '36';
+        pendingChannelPick[r.id] = '36';
+        syncModeGuidance();
+        pushToast('Switched Channel to 36 (supports HE160 with 60s DFS check). Click Save & Apply.', 'info', 5000);
+      });
+    };
+    container.querySelector('#hs-ht')?.addEventListener('change', syncModeGuidance);
+    container.querySelector('#hs-ch')?.addEventListener('change', syncModeGuidance);
+    syncModeGuidance();
+
     // Form submit
     container.querySelector('#hotspot-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -606,6 +741,8 @@ export const hotspotView = {
         delete pendingChannelPick[r.id];
         if (info?.keptRadioForSta) {
           pushToast(`Disabled ${r.bandLabel} AP while keeping ${r.id} up for Wi-Fi Client.`, 'info', 5500);
+        } else if (info?.adjustedFor160) {
+          pushToast(`Switched ${r.id} to Channel ${info.adjustedChannel} for 160 MHz (US/FCC Ch 149–165 max out at 80 MHz).`, 'info', 7000);
         } else if (info?.adjustedChannel || info?.adjustedHtmode) {
           const bits = [
             info.adjustedChannel ? `Ch ${info.adjustedChannel}` : '',
@@ -613,8 +750,11 @@ export const hotspotView = {
           ].filter(Boolean).join(' • ');
           pushToast(`Auto-synced ${r.id} (${bits}) for same-radio AP+STA stability.`, 'info', 6000);
         }
-        openRollback(`Update ${r.bandLabel} Hotspot (${r.id})`, 90);
-        setTimeout(refresh, 2200);
+        if (info?.needsDfsCac) {
+          pushToast('DFS radar check running (~60s). 5 GHz Wi-Fi will briefly go offline before reconnecting — rollback extended to 180s.', 'warn', 9000);
+        }
+        openRollback(`Update ${r.bandLabel} Hotspot (${r.id})`, info?.rollbackSec || 90);
+        setTimeout(refresh, info?.needsDfsCac ? 4000 : 2200);
       } catch (err) {
         pushToast(err.message || 'Failed to save hotspot configuration.', 'crit');
         btn.disabled = false;
@@ -639,7 +779,7 @@ export const hotspotView = {
           const sv = surveyCache[curR.id]?.channels?.find((x) => String(x.channel) === String(ch));
           const extra = sv
             ? ` — ${sv.busyPct != null ? `avg ${Math.round(sv.busyPct)}%` : `score ${sv.score}`}${sv.peakBusyPct != null && sv.peakBusyPct > (sv.busyPct ?? 0) + 4 ? `/pk ${Math.round(sv.peakBusyPct)}%` : ''}, ${sv.apCount} AP${sv.apCount === 1 ? '' : 's'}${recCh === sv.channel ? ' ★ Best' : ''}`
-            : '';
+            : channelRegulatoryNote(curR.band, ch);
           return `<option value="${esc(ch)}" ${String(curVal) === String(ch) ? 'selected' : ''}>${ch === 'auto' ? 'Auto' : `Channel ${ch}${extra}`}</option>`;
         }).join('');
       }
@@ -723,6 +863,7 @@ export const hotspotView = {
               }
               chSel.value = String(ch);
             }
+            syncModeGuidance();
             updateSurveyGridUi();
           }
           pushToast(`Selected Channel ${ch} for ${target.bandLabel} — click Save & Apply Settings to switch.`, 'info', 4000);
