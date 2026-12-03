@@ -6,11 +6,56 @@ USER="${2:-root}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+# Use a single multiplexed SSH ControlMaster connection so password-protected
+# routers prompt at most ONCE (and never conflict with piped tar streams).
+CTL_SOCK="/tmp/pocket-ap-ssh-$$.sock"
+SSH_OPTS=(
+  -o StrictHostKeyChecking=accept-new
+  -o ControlMaster=auto
+  -o "ControlPath=${CTL_SOCK}"
+  -o ControlPersist=60
+)
+
+cleanup() {
+  ssh -S "${CTL_SOCK}" -O exit "${USER}@${ROUTER}" >/dev/null 2>&1 || true
+  rm -f "${CTL_SOCK}"
+}
+trap cleanup EXIT
+
 echo "==> Deploying Pocket-AP to ${USER}@${ROUTER} ..."
 
+# Open the single master SSH connection up front (supports interactive TTY,
+# SSH keys, or optional SSH_PASS env var via sshpass / macOS built-in expect).
+if [ -n "${SSH_PASS:-}" ]; then
+  if command -v sshpass >/dev/null 2>&1; then
+    SSHPASS="${SSH_PASS}" sshpass -e ssh "${SSH_OPTS[@]}" -fN "${USER}@${ROUTER}"
+  elif command -v expect >/dev/null 2>&1; then
+    SSH_PASS="${SSH_PASS}" CTL_SOCK="${CTL_SOCK}" TARGET="${USER}@${ROUTER}" expect -c '
+      set timeout 20
+      log_user 0
+      spawn ssh -o StrictHostKeyChecking=accept-new -o ControlMaster=yes -o "ControlPath=$env(CTL_SOCK)" -o ControlPersist=60 -fN "$env(TARGET)"
+      expect {
+        -re "(?i)password:" { send -- "$env(SSH_PASS)\r"; exp_continue }
+        -re "(?i)yes/no" { send -- "yes\r"; exp_continue }
+        eof {}
+      }
+      lassign [wait] pid spawnid os_error exit_code
+      exit $exit_code
+    '
+  else
+    ssh "${SSH_OPTS[@]}" -fN "${USER}@${ROUTER}"
+  fi
+else
+  ssh "${SSH_OPTS[@]}" -fN "${USER}@${ROUTER}"
+fi
+
+rssh() {
+  ssh -o "ControlPath=${CTL_SOCK}" -o ControlMaster=no "${USER}@${ROUTER}" "$@"
+}
+
 # 1. Deploy static web app to /www/pocket-ap (never touches /www/index.html or LuCI)
-ssh -o StrictHostKeyChecking=accept-new "${USER}@${ROUTER}" 'mkdir -p /www/pocket-ap /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button'
-tar -C "${ROOT_DIR}/www" -cf - pocket-ap | ssh "${USER}@${ROUTER}" 'rm -rf /www/pocket-ap && tar -C /www -xf - && chown -R root:root /www/pocket-ap'
+rssh 'mkdir -p /www/pocket-ap /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button'
+tar -C "${ROOT_DIR}/www" -cf - pocket-ap | rssh 'rm -rf /www/pocket-ap && tar -C /www -xf - && chown -R root:root /www/pocket-ap'
 
 # 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, and hardware switch handler
 tar -C "${ROOT_DIR}/openwrt/files" -cf - \
@@ -24,10 +69,10 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
-  | ssh "${USER}@${ROUTER}" 'tar -C / -xf -'
+  | rssh 'tar -C / -xf -'
 
 # 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket, and reload rpcd
-ssh "${USER}@${ROUTER}" '
+rssh '
   chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
   chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta

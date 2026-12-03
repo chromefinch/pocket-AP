@@ -2,7 +2,7 @@
 
 import { MOCK_MODE, restoreSession, logout } from './api/ubus.js';
 import { fetchSnapshot } from './api/openwrt.js';
-import { getState, setState, subscribe, toggleDarkMode, pushToast } from './state/store.js';
+import { getState, setState, subscribe, setTheme, toggleDarkMode, pushToast } from './state/store.js';
 
 import { renderLogin } from './components/login.js';
 import { renderSidebar, bindSidebarEvents } from './components/sidebar.js';
@@ -133,6 +133,7 @@ function updateChrome(state) {
         }
       },
       onRefresh: () => refreshSnapshot(false),
+      onSelectTheme: (themeId) => setTheme(themeId),
       onToggleDark: () => toggleDarkMode(),
       onLogout: async () => {
         stopPolling();

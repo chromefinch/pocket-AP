@@ -1356,7 +1356,7 @@ tbody tr:hover { background: var(--surface-alt); }
 }
 .cs-seg-btn.active {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
 }
 .cs-seg-btn:disabled {
   opacity: 0.6;
@@ -1405,6 +1405,79 @@ tbody tr:hover { background: var(--surface-alt); }
 }
 .cs-th-btn:hover {
   color: var(--accent);
+}
+
+/* Theme Picker (Topbar + System Swatch Grid) */
+.topbar-theme-select {
+  width: auto;
+  max-width: 142px;
+  padding: 5px 8px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+}
+.topbar-theme-select:hover {
+  border-color: var(--accent);
+}
+@media (max-width: 560px) {
+  .topbar-theme-select { max-width: 110px; font-size: 0.76rem; padding: 4px 6px; }
+}
+
+.theme-swatch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(145px, 1fr));
+  gap: 8px;
+}
+.theme-swatch-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.theme-swatch-card:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.theme-swatch-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.theme-swatch-dots {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+.theme-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  display: inline-block;
+}
+.theme-swatch-name {
+  font-size: 0.82rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.theme-swatch-tag {
+  font-size: 0.69rem;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 .ch-bar-fill {
   width: 100%;

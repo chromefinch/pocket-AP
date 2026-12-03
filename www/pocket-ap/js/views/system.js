@@ -5,7 +5,7 @@ import {
   saveSystemSettings, changeRootPassword, controlService,
   readSystemLog, rebootRouter, saveSwitchConfig
 } from '../api/openwrt.js';
-import { setTheme, pushToast } from '../state/store.js';
+import { THEMES, setTheme, pushToast } from '../state/store.js';
 
 let activeTab = 'overview';
 let sysLogs = [];
@@ -77,11 +77,20 @@ export const systemView = {
               </div>
 
               <div>
-                <h4 style="margin-bottom:10px;">Appearance Theme</h4>
-                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px;">
-                  <button type="button" class="btn ${state.theme === 'light' ? 'btn-primary' : ''}" data-set-theme="light">Pocket Teal (Default)</button>
-                  <button type="button" class="btn ${state.theme === 'dark' ? 'btn-primary' : ''}" data-set-theme="dark">Dark Mode</button>
-                  <button type="button" class="btn ${state.theme === 'crimson' ? 'btn-primary' : ''}" data-set-theme="crimson">Crimson</button>
+                <h4 style="margin-bottom:8px;">Appearance Theme</h4>
+                <div class="hint" style="margin-bottom:10px;">
+                  Pocket-AP originals, GNOME &amp; terminal emulator palettes, and <code>bpytop</code> themes. You can also switch anytime from the top bar.
+                </div>
+                <div class="theme-swatch-grid" style="margin-bottom:16px;">
+                  ${THEMES.map((t) => `
+                    <button type="button" class="theme-swatch-card ${state.theme === t.id ? 'active' : ''}" data-set-theme="${esc(t.id)}" title="${esc(t.label)} (${esc(t.group)})">
+                      <span class="theme-swatch-dots">
+                        ${t.swatches.map((hex) => `<span class="theme-dot" style="background:${hex};"></span>`).join('')}
+                      </span>
+                      <span class="theme-swatch-name">${esc(t.label)}</span>
+                      <span class="theme-swatch-tag">${t.group === 'Pocket-AP' ? (t.isDark ? 'Dark' : 'Light') : esc(t.group)}</span>
+                    </button>
+                  `).join('')}
                 </div>
 
                 <h4 style="margin-bottom:8px;">Backend Integration Status</h4>

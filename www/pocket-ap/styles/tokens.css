@@ -1,4 +1,4 @@
-/* Pocket-AP Design Tokens — Authentic RaspAP Palette + Dark & Crimson Themes */
+/* Pocket-AP Design Tokens — Authentic RaspAP Palette + Dark, Crimson & bpytop Themes */
 
 :root {
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -114,4 +114,569 @@
   --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
   --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+/* ---- bpytop-Inspired Color Themes (aristocratos/bpytop) ---- */
+
+/* Dracula — Vibrant purple, cyan & pink on deep slate */
+[data-theme="dracula"] {
+  --bg: #21222c;
+  --surface: #282a36;
+  --surface-alt: #313444;
+  --border: #44475a;
+  --border-strong: #575b73;
+  --text: #f8f8f2;
+  --text-muted: #d2d4e6;
+  --text-dim: #8b96c2;
+  --text-light: #6272a4;
+
+  --accent: #bd93f9;
+  --accent-hover: #caa8ff;
+  --accent-soft: rgba(189, 147, 249, 0.18);
+  --accent-fg: #1b1c26;
+
+  --card-header-bg: #4d3b75;
+  --card-header-fg: #f8f8f2;
+
+  --good: #50fa7b;
+  --led-up: #50fa7b;
+  --good-soft: rgba(80, 250, 123, 0.15);
+  --warn: #ffb86c;
+  --led-warn: #f1fa8c;
+  --warn-soft: rgba(255, 184, 108, 0.18);
+  --crit: #ff5555;
+  --led-down: #ff5555;
+  --crit-soft: rgba(255, 85, 85, 0.18);
+  --info: #8be9fd;
+  --info-soft: rgba(139, 233, 253, 0.15);
+
+  --navbar-bg: #1e1f29;
+  --navbar-border: #3a3d4e;
+  --sidebar-bg: #1e1f29;
+  --sidebar-border: #3a3d4e;
+  --sidebar-text: #d8dae8;
+  --sidebar-active-bg: rgba(189, 147, 249, 0.18);
+  --sidebar-active-text: #bd93f9;
+
+  --line-inactive: #6272a4;
+  --line-active: #bd93f9;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+/* Nord — Arctic polar night with frost cyan & aurora accents */
+[data-theme="nord"] {
+  --bg: #242933;
+  --surface: #2e3440;
+  --surface-alt: #363d4c;
+  --border: #434c5e;
+  --border-strong: #4c566a;
+  --text: #eceff4;
+  --text-muted: #d8dee9;
+  --text-dim: #9aa7bd;
+  --text-light: #7b88a1;
+
+  --accent: #88c0d0;
+  --accent-hover: #9bcddb;
+  --accent-soft: rgba(136, 192, 208, 0.18);
+  --accent-fg: #1d222b;
+
+  --card-header-bg: #3b526b;
+  --card-header-fg: #eceff4;
+
+  --good: #a3be8c;
+  --led-up: #a3be8c;
+  --good-soft: rgba(163, 190, 140, 0.16);
+  --warn: #ebcb8b;
+  --led-warn: #ebcb8b;
+  --warn-soft: rgba(235, 203, 139, 0.18);
+  --crit: #bf616a;
+  --led-down: #d06f79;
+  --crit-soft: rgba(191, 97, 106, 0.22);
+  --info: #81a1c1;
+  --info-soft: rgba(129, 161, 193, 0.18);
+
+  --navbar-bg: #272c36;
+  --navbar-border: #3b4252;
+  --sidebar-bg: #272c36;
+  --sidebar-border: #3b4252;
+  --sidebar-text: #d8dee9;
+  --sidebar-active-bg: rgba(136, 192, 208, 0.16);
+  --sidebar-active-text: #88c0d0;
+
+  --line-inactive: #5e6a82;
+  --line-active: #88c0d0;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.6);
+}
+
+/* Gruvbox Dark — Warm retro amber, olive & terracotta */
+[data-theme="gruvbox-dark"] {
+  --bg: #1d2021;
+  --surface: #282828;
+  --surface-alt: #32302f;
+  --border: #49433e;
+  --border-strong: #665c54;
+  --text: #ebdbb2;
+  --text-muted: #d5c4a1;
+  --text-dim: #a89984;
+  --text-light: #928374;
+
+  --accent: #fabd2f;
+  --accent-hover: #facc55;
+  --accent-soft: rgba(250, 189, 47, 0.17);
+  --accent-fg: #1d2021;
+
+  --card-header-bg: #6b4e1e;
+  --card-header-fg: #fbf1c7;
+
+  --good: #b8bb26;
+  --led-up: #b8bb26;
+  --good-soft: rgba(184, 187, 38, 0.16);
+  --warn: #fe8019;
+  --led-warn: #fabd2f;
+  --warn-soft: rgba(254, 128, 25, 0.18);
+  --crit: #fb4934;
+  --led-down: #fb4934;
+  --crit-soft: rgba(251, 73, 52, 0.18);
+  --info: #83a598;
+  --info-soft: rgba(131, 165, 152, 0.18);
+
+  --navbar-bg: #222424;
+  --navbar-border: #3c3836;
+  --sidebar-bg: #222424;
+  --sidebar-border: #3c3836;
+  --sidebar-text: #d5c4a1;
+  --sidebar-active-bg: rgba(250, 189, 47, 0.16);
+  --sidebar-active-text: #fabd2f;
+
+  --line-inactive: #665c54;
+  --line-active: #fabd2f;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.68);
+}
+
+/* Monokai — Vivid magenta, lime & electric cyan on charcoal */
+[data-theme="monokai"] {
+  --bg: #1e1f1a;
+  --surface: #272822;
+  --surface-alt: #31322a;
+  --border: #46473d;
+  --border-strong: #5c5d50;
+  --text: #f8f8f2;
+  --text-muted: #d4d4c8;
+  --text-dim: #9c9883;
+  --text-light: #75715e;
+
+  --accent: #f92672;
+  --accent-hover: #ff4789;
+  --accent-soft: rgba(249, 38, 114, 0.18);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #6b1a3a;
+  --card-header-fg: #f8f8f2;
+
+  --good: #a6e22e;
+  --led-up: #a6e22e;
+  --good-soft: rgba(166, 226, 46, 0.15);
+  --warn: #fd971f;
+  --led-warn: #e6db74;
+  --warn-soft: rgba(253, 151, 31, 0.18);
+  --crit: #ff5370;
+  --led-down: #f92672;
+  --crit-soft: rgba(249, 38, 114, 0.2);
+  --info: #66d9ef;
+  --info-soft: rgba(102, 217, 239, 0.16);
+
+  --navbar-bg: #22231e;
+  --navbar-border: #3b3c34;
+  --sidebar-bg: #22231e;
+  --sidebar-border: #3b3c34;
+  --sidebar-text: #e0e0d4;
+  --sidebar-active-bg: rgba(249, 38, 114, 0.18);
+  --sidebar-active-text: #ff6aa0;
+
+  --line-inactive: #6c6a58;
+  --line-active: #f92672;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.68);
+}
+
+/* Solarized Dark — Precision ocean-teal & warm sand */
+[data-theme="solarized-dark"] {
+  --bg: #00212b;
+  --surface: #073642;
+  --surface-alt: #0b414f;
+  --border: #175261;
+  --border-strong: #24687a;
+  --text: #eee8d5;
+  --text-muted: #b5c2c2;
+  --text-dim: #839496;
+  --text-light: #657b83;
+
+  --accent: #2aa198;
+  --accent-hover: #35bab0;
+  --accent-soft: rgba(42, 161, 152, 0.2);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #0d545c;
+  --card-header-fg: #fdf6e3;
+
+  --good: #859900;
+  --led-up: #a7bf1a;
+  --good-soft: rgba(133, 153, 0, 0.2);
+  --warn: #cb8a00;
+  --led-warn: #d4a317;
+  --warn-soft: rgba(181, 137, 0, 0.22);
+  --crit: #dc322f;
+  --led-down: #ef4444;
+  --crit-soft: rgba(220, 50, 47, 0.22);
+  --info: #268bd2;
+  --info-soft: rgba(38, 139, 210, 0.2);
+
+  --navbar-bg: #002b36;
+  --navbar-border: #114552;
+  --sidebar-bg: #002b36;
+  --sidebar-border: #114552;
+  --sidebar-text: #c2cece;
+  --sidebar-active-bg: rgba(42, 161, 152, 0.2);
+  --sidebar-active-text: #3ec6bc;
+
+  --line-inactive: #4d6a73;
+  --line-active: #2aa198;
+  --shadow-sm: 0 2px 6px rgba(0, 12, 18, 0.42);
+  --shadow-md: 0 6px 18px rgba(0, 12, 18, 0.52);
+  --shadow-lg: 0 16px 40px rgba(0, 12, 18, 0.7);
+}
+
+/* Ayu Mirage — Deep indigo night with warm gold & sky cyan */
+[data-theme="ayu"] {
+  --bg: #171c26;
+  --surface: #1f2430;
+  --surface-alt: #272d3b;
+  --border: #333c4e;
+  --border-strong: #465169;
+  --text: #e6e4dc;
+  --text-muted: #b8becc;
+  --text-dim: #7f8a9e;
+  --text-light: #646f82;
+
+  --accent: #ffcc66;
+  --accent-hover: #ffd985;
+  --accent-soft: rgba(255, 204, 102, 0.16);
+  --accent-fg: #1b202b;
+
+  --card-header-bg: #313d54;
+  --card-header-fg: #f3f1ea;
+
+  --good: #bae67e;
+  --led-up: #bae67e;
+  --good-soft: rgba(186, 230, 126, 0.15);
+  --warn: #ffa759;
+  --led-warn: #ffcc66;
+  --warn-soft: rgba(255, 167, 89, 0.18);
+  --crit: #f28779;
+  --led-down: #ff6666;
+  --crit-soft: rgba(242, 135, 121, 0.18);
+  --info: #5ccfe6;
+  --info-soft: rgba(92, 207, 230, 0.16);
+
+  --navbar-bg: #1a1f2b;
+  --navbar-border: #2c3445;
+  --sidebar-bg: #1a1f2b;
+  --sidebar-border: #2c3445;
+  --sidebar-text: #c7ccd9;
+  --sidebar-active-bg: rgba(255, 204, 102, 0.15);
+  --sidebar-active-text: #ffcc66;
+
+  --line-inactive: #525d73;
+  --line-active: #ffcc66;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+/* One Dark — Atom-inspired cool charcoal with crisp blue & sage */
+[data-theme="onedark"] {
+  --bg: #21252b;
+  --surface: #282c34;
+  --surface-alt: #303540;
+  --border: #3e4451;
+  --border-strong: #525969;
+  --text: #e5e9f0;
+  --text-muted: #abb2bf;
+  --text-dim: #7f8799;
+  --text-light: #636d83;
+
+  --accent: #61afef;
+  --accent-hover: #7bc0f7;
+  --accent-soft: rgba(97, 175, 239, 0.18);
+  --accent-fg: #181c22;
+
+  --card-header-bg: #2b4566;
+  --card-header-fg: #f0f4fa;
+
+  --good: #98c379;
+  --led-up: #98c379;
+  --good-soft: rgba(152, 195, 121, 0.16);
+  --warn: #e5c07b;
+  --led-warn: #e5c07b;
+  --warn-soft: rgba(229, 192, 123, 0.18);
+  --crit: #e06c75;
+  --led-down: #e06c75;
+  --crit-soft: rgba(224, 108, 117, 0.18);
+  --info: #56b6c2;
+  --info-soft: rgba(86, 182, 194, 0.16);
+
+  --navbar-bg: #1e2228;
+  --navbar-border: #353b45;
+  --sidebar-bg: #1e2228;
+  --sidebar-border: #353b45;
+  --sidebar-text: #c2c8d4;
+  --sidebar-active-bg: rgba(97, 175, 239, 0.16);
+  --sidebar-active-text: #61afef;
+
+  --line-inactive: #596275;
+  --line-active: #61afef;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+/* Kyli0x — Cyberpunk / Synthwave neon magenta & electric cyan */
+[data-theme="kyli0x"] {
+  --bg: #110e1a;
+  --surface: #1a1528;
+  --surface-alt: #231d36;
+  --border: #372d54;
+  --border-strong: #4d3e75;
+  --text: #f3efff;
+  --text-muted: #c6bce6;
+  --text-dim: #8b7db5;
+  --text-light: #6d6094;
+
+  --accent: #ff2a85;
+  --accent-hover: #ff4f99;
+  --accent-soft: rgba(255, 42, 133, 0.2);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #4d194d;
+  --card-header-fg: #f8f4ff;
+
+  --good: #00f5a0;
+  --led-up: #00f5a0;
+  --good-soft: rgba(0, 245, 160, 0.15);
+  --warn: #ffd166;
+  --led-warn: #ffd166;
+  --warn-soft: rgba(255, 209, 102, 0.18);
+  --crit: #ff4d6d;
+  --led-down: #ff2a6d;
+  --crit-soft: rgba(255, 77, 109, 0.2);
+  --info: #00d9f5;
+  --info-soft: rgba(0, 217, 245, 0.16);
+
+  --navbar-bg: #151122;
+  --navbar-border: #2e2447;
+  --sidebar-bg: #151122;
+  --sidebar-border: #2e2447;
+  --sidebar-text: #d4cbf0;
+  --sidebar-active-bg: rgba(255, 42, 133, 0.2);
+  --sidebar-active-text: #ff69ab;
+
+  --line-inactive: #594a82;
+  --line-active: #00d9f5;
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.55);
+  --shadow-lg: 0 16px 42px rgba(0, 0, 0, 0.72);
+}
+
+/* Matcha Dark Sea — Deep emerald slate with sea-green highlights */
+[data-theme="matcha-dark-sea"] {
+  --bg: #141a1b;
+  --surface: #1b2224;
+  --surface-alt: #232c2f;
+  --border: #2f3c40;
+  --border-strong: #415257;
+  --text: #e3f0ef;
+  --text-muted: #b0c7c5;
+  --text-dim: #7b9694;
+  --text-light: #5f7876;
+
+  --accent: #2eb398;
+  --accent-hover: #3bc7aa;
+  --accent-soft: rgba(46, 179, 152, 0.19);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #184f46;
+  --card-header-fg: #eaf7f5;
+
+  --good: #4cd996;
+  --led-up: #4cd996;
+  --good-soft: rgba(76, 217, 150, 0.16);
+  --warn: #f4c152;
+  --led-warn: #f4c152;
+  --warn-soft: rgba(244, 193, 82, 0.18);
+  --crit: #ef6b73;
+  --led-down: #ef6b73;
+  --crit-soft: rgba(239, 107, 115, 0.19);
+  --info: #4fc3f7;
+  --info-soft: rgba(79, 195, 247, 0.16);
+
+  --navbar-bg: #161d1f;
+  --navbar-border: #273336;
+  --sidebar-bg: #161d1f;
+  --sidebar-border: #273336;
+  --sidebar-text: #c2d6d4;
+  --sidebar-active-bg: rgba(46, 179, 152, 0.18);
+  --sidebar-active-text: #45d1b4;
+
+  --line-inactive: #4b6163;
+  --line-active: #2eb398;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.45);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.65);
+}
+
+/* Dusklight — Warm parchment light theme with terracotta & sage accents */
+[data-theme="dusklight"] {
+  --bg: #f6f1ea;
+  --surface: #fffdf9;
+  --surface-alt: #f0e8de;
+  --border: #dfd3c5;
+  --border-strong: #c9b9a7;
+  --text: #2c241e;
+  --text-muted: #5a4c42;
+  --text-dim: #877668;
+  --text-light: #a39284;
+
+  --accent: #b85c38;
+  --accent-hover: #9e4b2b;
+  --accent-soft: rgba(184, 92, 56, 0.12);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #9c4a2b;
+  --card-header-fg: #fffaf5;
+
+  --good: #3a8756;
+  --led-up: #7bd638;
+  --good-soft: rgba(58, 135, 86, 0.14);
+  --warn: #c77c14;
+  --led-warn: #f5b301;
+  --warn-soft: rgba(199, 124, 20, 0.16);
+  --crit: #c43a40;
+  --led-down: #e53935;
+  --crit-soft: rgba(196, 58, 64, 0.14);
+  --info: #377b9e;
+  --info-soft: rgba(55, 123, 158, 0.14);
+
+  --navbar-bg: #f2ebe2;
+  --navbar-border: #dfd3c5;
+  --sidebar-bg: #f2ebe2;
+  --sidebar-border: #dfd3c5;
+  --sidebar-text: #5a4c42;
+  --sidebar-active-bg: rgba(184, 92, 56, 0.12);
+  --sidebar-active-text: #9e4b2b;
+
+  --line-inactive: #a39284;
+  --line-active: #b85c38;
+}
+
+/* ---- GNOME Edition & Terminal Emulator Themes ---- */
+
+/* Ghostty — Signature dark-slate terminal with electric blue, emerald & cyan */
+[data-theme="ghostty"] {
+  --bg: #1c1f26;
+  --surface: #242830;
+  --surface-alt: #2c313c;
+  --border: #383e4c;
+  --border-strong: #4b5366;
+  --text: #f5f7fa;
+  --text-muted: #c2cad8;
+  --text-dim: #848fa3;
+  --text-light: #636d83;
+
+  --accent: #51a1ff;
+  --accent-hover: #6db1ff;
+  --accent-soft: rgba(81, 161, 255, 0.18);
+  --accent-fg: #121721;
+
+  --card-header-bg: #233859;
+  --card-header-fg: #f5f7fa;
+
+  --good: #2ec27e;
+  --led-up: #4ad67c;
+  --good-soft: rgba(46, 194, 126, 0.16);
+  --warn: #e8b504;
+  --led-warn: #f6d32d;
+  --warn-soft: rgba(232, 181, 4, 0.18);
+  --crit: #ed333b;
+  --led-down: #ed333b;
+  --crit-soft: rgba(237, 51, 59, 0.2);
+  --info: #0ab9dc;
+  --info-soft: rgba(10, 185, 220, 0.16);
+
+  --navbar-bg: #181b21;
+  --navbar-border: #2f3542;
+  --sidebar-bg: #181b21;
+  --sidebar-border: #2f3542;
+  --sidebar-text: #cfd6e3;
+  --sidebar-active-bg: rgba(81, 161, 255, 0.16);
+  --sidebar-active-text: #6db1ff;
+
+  --line-inactive: #525b6e;
+  --line-active: #51a1ff;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.38);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.48);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.68);
+}
+
+/* Ptyxis — GNOME Libadwaita charcoal with signature GNOME Blue & Adwaita accents */
+[data-theme="ptyxis"] {
+  --bg: #1e1e1e;
+  --surface: #262626;
+  --surface-alt: #303030;
+  --border: #3d3d3d;
+  --border-strong: #525252;
+  --text: #f6f5f4;
+  --text-muted: #c0bfbc;
+  --text-dim: #9a9996;
+  --text-light: #77767b;
+
+  --accent: #3584e4;
+  --accent-hover: #4a95ed;
+  --accent-soft: rgba(53, 132, 228, 0.2);
+  --accent-fg: #ffffff;
+
+  --card-header-bg: #1c508f;
+  --card-header-fg: #f6f5f4;
+
+  --good: #33d17a;
+  --led-up: #33d17a;
+  --good-soft: rgba(51, 209, 122, 0.16);
+  --warn: #e5a50a;
+  --led-warn: #f6d32d;
+  --warn-soft: rgba(229, 165, 10, 0.18);
+  --crit: #e01b24;
+  --led-down: #f66151;
+  --crit-soft: rgba(224, 27, 36, 0.22);
+  --info: #62a0ea;
+  --info-soft: rgba(98, 160, 234, 0.18);
+
+  --navbar-bg: #242424;
+  --navbar-border: #383838;
+  --sidebar-bg: #242424;
+  --sidebar-border: #383838;
+  --sidebar-text: #deddda;
+  --sidebar-active-bg: rgba(53, 132, 228, 0.2);
+  --sidebar-active-text: #62a0ea;
+
+  --line-inactive: #5e5c64;
+  --line-active: #3584e4;
+  --shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 6px 18px rgba(0, 0, 0, 0.5);
+  --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.7);
 }

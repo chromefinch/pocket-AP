@@ -22,6 +22,7 @@ ssh "${USER}@${ROUTER}" '
   rm -f /usr/libexec/pocket-ap-apsta
   rm -f /usr/libexec/pocket-ap-switch
   rm -f /usr/libexec/pocket-ap-adguard
+  rm -f /usr/libexec/pocket-ap-client-survey
   rm -f /etc/rc.button/BTN_0
   rm -f /etc/hotplug.d/iface/95-pocket-ap-portal
   rm -f /etc/hotplug.d/iface/96-pocket-ap-apsta
