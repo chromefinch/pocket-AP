@@ -6,7 +6,7 @@
 
 'use strict';
 
-import { access, popen, glob, readfile, writefile, open, mkdir, stat, unlink, chmod } from 'fs';
+import { access, popen, glob, readfile, writefile, open, mkdir, stat, unlink, chmod, readlink } from 'fs';
 
 let socketMod = null;
 try { socketMod = require('socket'); } catch (e) {}
@@ -17,6 +17,8 @@ const PERSIST_DIR = '/etc/pocket-ap';
 const AGH_API_BASE = 'http://127.0.0.1:3000/control';
 const AGH_DNS_ADDR = '127.0.0.1#5353';
 const WIFI_PROFILES_FILE = '/etc/pocket-ap/wifi-profiles.json';
+const TTL_CFG_FILE = '/etc/pocket-ap/ttl.json';
+const TTL_NFT_FILE = '/etc/nftables.d/95-pocket-ap-ttl.nft';
 const SWITCH_CFG_FILE = '/etc/pocket-ap/switch.json';
 const SWITCH_LAST_FILE = '/tmp/pocket-ap-switch.last';
 const WWW_INDEX = '/www/index.html';
@@ -540,6 +542,13 @@ function normalizeUnicastMac(raw) {
 	return s;
 }
 
+function clampTtl(v) {
+	let n = int(+(v ?? 0));
+	if (n <= 0) return 0;
+	if (n > 255) return 255;
+	return n;
+}
+
 function saveWifiProfiles(profiles) {
 	ensurePersistDir();
 	let clean = [];
@@ -564,11 +573,158 @@ function saveWifiProfiles(profiles) {
 			locked: !!p.locked,
 			bssid: trim(`${p.bssid ?? ''}`),
 			macaddr: normalizeUnicastMac(p.macaddr),
+			ttl: clampTtl(p.ttl),
 			savedAt: +p.savedAt || 0
 		});
 	}
 	writeSecretFile(WIFI_PROFILES_FILE, sprintf('%J\n', clean));
 	return { ok: true, profiles: clean };
+}
+
+function readTtlConfig() {
+	let wwan_ttl = 0;
+	let tether_ttl = 0;
+	let raw = readfile(TTL_CFG_FILE);
+	if (raw) {
+		try {
+			let j = json(raw);
+			if (type(j) == 'object') {
+				wwan_ttl = clampTtl(j.wwan_ttl);
+				tether_ttl = clampTtl(j.tether_ttl);
+			}
+		} catch (e) {}
+	}
+	let active = !!access(TTL_NFT_FILE) && (wwan_ttl > 0 || tether_ttl > 0);
+	return { wwan_ttl, tether_ttl, active };
+}
+
+function saveTtlConfig(args) {
+	let cur = readTtlConfig();
+	let wwan_ttl = (args?.wwan_ttl != null) ? clampTtl(args.wwan_ttl) : cur.wwan_ttl;
+	let tether_ttl = (args?.tether_ttl != null) ? clampTtl(args.tether_ttl) : cur.tether_ttl;
+	writeSecretFile(TTL_CFG_FILE, sprintf('%J\n', { wwan_ttl, tether_ttl }));
+	if (access('/usr/libexec/pocket-ap-ttl')) {
+		let fd = popen('/usr/libexec/pocket-ap-ttl apply 2>/dev/null');
+		if (fd) {
+			fd.read('all');
+			fd.close();
+		}
+	}
+	let st = readTtlConfig();
+	st.ok = true;
+	return st;
+}
+
+const TETHER_DRIVERS = ['ipheth', 'rndis_host', 'cdc_ncm', 'cdc_ether'];
+
+function readTetherStatus() {
+	let kmods = {
+		ipheth: !!access('/sys/module/ipheth') || !!access('/lib/modules') && length(glob('/lib/modules/*/ipheth.ko*') ?? []) > 0,
+		rndis: !!access('/sys/module/rndis_host') || length(glob('/lib/modules/*/rndis_host.ko*') ?? []) > 0,
+		cdc_ncm: !!access('/sys/module/cdc_ncm') || length(glob('/lib/modules/*/cdc_ncm.ko*') ?? []) > 0,
+		cdc_ether: !!access('/sys/module/cdc_ether') || length(glob('/lib/modules/*/cdc_ether.ko*') ?? []) > 0
+	};
+	let usbmuxdInstalled = !!access('/usr/sbin/usbmuxd');
+	let usbmuxdRunning = !!access('/var/run/usbmuxd');
+
+	// Scan USB bus for attached smartphones (ignore root hubs & interface subdirs)
+	let usbPhones = [];
+	for (let p in (glob('/sys/bus/usb/devices/*') ?? [])) {
+		let name = replace(p, /^.*\//, '');
+		if (substr(name, 0, 3) == 'usb' || index(name, ':') >= 0) continue;
+		let vid = lc(readTrim(`${p}/idVendor`) ?? '');
+		if (!length(vid)) continue;
+		let pid = lc(readTrim(`${p}/idProduct`) ?? '');
+		let mfg = readTrim(`${p}/manufacturer`) ?? '';
+		let prod = readTrim(`${p}/product`) ?? '';
+		let speed = readTrim(`${p}/speed`) ?? '';
+		let kind = 'usb';
+		if (vid == '05ac') kind = 'ios';
+		else if (vid == '18d1' || vid == '04e8' || vid == '2a70' || vid == '22b8' || vid == '2717' || vid == '0bb4' || vid == '1004' || vid == '12d1') kind = 'android';
+		push(usbPhones, {
+			bus_id: name,
+			vendor_id: vid,
+			product_id: pid,
+			manufacturer: mfg,
+			product: prod || (kind == 'ios' ? 'Apple iPhone / iPad' : 'USB Device'),
+			speed_mbps: speed ? +speed : null,
+			kind
+		});
+	}
+
+	// Scan network devices for active USB tethering drivers
+	let netdev = null;
+	for (let p in (glob('/sys/class/net/*') ?? [])) {
+		let dev = replace(p, /^.*\//, '');
+		if (dev == 'lo' || dev == 'eth0' || dev == 'eth1' || substr(dev, 0, 3) == 'br-' || substr(dev, 0, 3) == 'phy' || substr(dev, 0, 2) == 'wg')
+			continue;
+		let drvLink = readlink(`${p}/device/driver`);
+		if (!drvLink) continue;
+		let drv = replace(drvLink, /^.*\//, '');
+		if (!(drv in TETHER_DRIVERS)) continue;
+		let mac = uc(readTrim(`${p}/address`) ?? '');
+		let carrier = (readTrim(`${p}/carrier`) ?? '0') == '1';
+		let oper = readTrim(`${p}/operstate`) ?? 'unknown';
+		netdev = {
+			device: dev,
+			driver: drv,
+			kind: drv == 'ipheth' ? 'ios' : 'android',
+			mac,
+			carrier,
+			operstate: oper
+		};
+		break;
+	}
+
+	let uciDisabled = false;
+	let uciDevice = '';
+	if (uciMod) {
+		try {
+			let cur = uciMod.cursor();
+			uciDisabled = cur.get('network', 'tethering', 'disabled') == '1';
+			uciDevice = `${cur.get('network', 'tethering', 'device') ?? ''}`;
+		} catch (e) {}
+	}
+
+	let state = 'idle';
+	if (netdev) {
+		state = uciDisabled ? 'disabled' : 'ready';
+	} else if (length(usbPhones) > 0) {
+		let hasIos = false;
+		for (let u in usbPhones) {
+			if (u.kind == 'ios') hasIos = true;
+		}
+		state = hasIos ? 'awaiting_ios_trust' : 'awaiting_android_tether';
+	}
+
+	return {
+		installed: kmods.ipheth || kmods.rndis || kmods.cdc_ncm || kmods.cdc_ether,
+		kmods,
+		usbmuxd_installed: usbmuxdInstalled,
+		usbmuxd_running: usbmuxdRunning,
+		state,
+		uci_disabled: uciDisabled,
+		uci_device: uciDevice,
+		netdev,
+		usb_devices: usbPhones
+	};
+}
+
+const ALLOWED_TETHER_ACTIONS = ['attach', 'enable', 'disable', 'restart_usbmuxd'];
+
+function callTetherHelper(action) {
+	if (!(action in ALLOWED_TETHER_ACTIONS))
+		return { ok: false, error: 'Unsupported tethering action' };
+	if (!access('/usr/libexec/pocket-ap-tether'))
+		return { ok: false, error: 'USB tethering helper unavailable' };
+	let fd = popen(`/usr/libexec/pocket-ap-tether ${action} 2>/dev/null`);
+	if (!fd) return { ok: false, error: 'Failed to run USB tethering helper' };
+	let raw = trim(fd.read('all') ?? '');
+	fd.close();
+	let res = { ok: true };
+	try { if (length(raw)) res = json(raw); } catch (e) {}
+	res.status = readTetherStatus();
+	return res;
 }
 
 function getLandingMode() {
@@ -2077,8 +2233,36 @@ const methods = {
 				portal: callPortalHelper('status'),
 				hw_switch: readSwitchState(),
 				apsta: readApStaState(),
+				ttl: readTtlConfig(),
+				tether: readTetherStatus(),
 				client_survey_running: getClientSurveyPid() != null
 			};
+		}
+	},
+
+	ttl_get: {
+		call: function() {
+			return readTtlConfig();
+		}
+	},
+
+	ttl_set: {
+		args: { wwan_ttl: 0, tether_ttl: 0 },
+		call: function(request) {
+			return saveTtlConfig(request.args ?? {});
+		}
+	},
+
+	tether_status: {
+		call: function() {
+			return readTetherStatus();
+		}
+	},
+
+	tether_control: {
+		args: { action: 'attach' },
+		call: function(request) {
+			return callTetherHelper(`${request.args?.action ?? 'attach'}`);
 		}
 	},
 

@@ -4,7 +4,7 @@ import { esc, icon, fmtUptime, renderSignalBars } from '../utils/dom.js';
 import {
   scanWifiNetworks, joinWifiRepeater, disconnectWifiRepeater, runDiagnostic,
   saveWifiProfiles, setDnsRebindProtection, cloneMacAddress, normalizeUnicastMac,
-  startPortalMode, stopPortalMode, probePortalMode, syncApSta
+  normalizeTtl, setTtlConfig, startPortalMode, stopPortalMode, probePortalMode, syncApSta
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -13,12 +13,51 @@ let scanning = false;
 let scanError = '';
 let portalResult = null;
 let activeTab = 'nearby'; // 'nearby' | 'saved' | 'portal'
-// Preserve unsaved Generated/Custom MAC & passphrase drafts across re-renders
+// Preserve unsaved Generated/Custom MAC, TTL & passphrase drafts across re-renders
 const draftMacs = new Map();
 const draftKeys = new Map();
+const draftTtls = new Map();
+
+const TTL_PRESETS = ['0', '65', '64', '63', '128', '127'];
 
 function cardDraftKey(ssid, radioId) {
   return `${ssid || ''}::${radioId || ''}`;
+}
+
+function renderTtlFieldHtml(ttlNum, disabled = false) {
+  const n = Number(ttlNum || 0);
+  const strVal = n > 0 ? String(n) : '0';
+  const isPreset = TTL_PRESETS.includes(strVal);
+  const selVal = isPreset ? strVal : 'custom';
+  const customVal = isPreset ? '' : strVal;
+  return `
+    <div class="field" style="margin-bottom:4px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+        <label>Client TTL</label>
+        <span class="hint" data-ttl-badge style="font-size:0.72rem; ${n > 0 ? 'color:var(--accent); font-weight:600;' : ''}">${n > 0 ? `TTL ${n}` : 'Default'}</span>
+      </div>
+      <div class="input-row">
+        <select name="ttl_preset" style="font-size:0.78rem;" ${disabled ? 'disabled' : ''}>
+          <option value="0" ${selVal === '0' ? 'selected' : ''}>Off (Default pass-through)</option>
+          <option value="65" ${selVal === '65' ? 'selected' : ''}>65 · iOS/Android/macOS +1 ★ Best (Hotspot)</option>
+          <option value="64" ${selVal === '64' ? 'selected' : ''}>64 · macOS/Linux/iOS/Android ★ Best (Hotel)</option>
+          <option value="63" ${selVal === '63' ? 'selected' : ''}>63 · macOS / Linux / iOS / Android − 1</option>
+          <option value="128" ${selVal === '128' ? 'selected' : ''}>128 · Windows (10/11) Direct</option>
+          <option value="127" ${selVal === '127' ? 'selected' : ''}>127 · Windows (10/11) − 1</option>
+          <option value="custom" ${selVal === 'custom' ? 'selected' : ''}>Custom TTL (1–255)…</option>
+        </select>
+        <input type="number" name="ttl_custom" class="mono" min="1" max="255" placeholder="65" value="${esc(customVal)}" style="width:74px; flex:0 0 74px; font-size:0.78rem; display:${selVal === 'custom' ? 'block' : 'none'};" ${disabled ? 'disabled' : ''}>
+      </div>
+    </div>
+  `;
+}
+
+function readFormTtl(form) {
+  const sel = form?.querySelector('select[name="ttl_preset"]');
+  const custom = form?.querySelector('input[name="ttl_custom"]');
+  if (!sel) return 0;
+  if (sel.value === 'custom') return normalizeTtl(custom?.value || '0');
+  return normalizeTtl(sel.value);
 }
 
 function randomLocallyAdministeredMac() {
@@ -78,6 +117,7 @@ export const wifiClientView = {
                 <div class="kv-row"><span class="kv-k">WWAN IPv4</span><span class="kv-v" data-sta-ip>${esc(sta.ipv4 || 'Pending DHCP')}</span></div>
                 <div class="kv-row"><span class="kv-k">Gateway</span><span class="kv-v" data-sta-gw>${esc(sta.gateway || '—')}</span></div>
                 <div class="kv-row"><span class="kv-k">Client MAC</span><span class="kv-v mono" style="font-size:0.84rem;" data-sta-mac>${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Client TTL</span><span class="kv-v mono" style="font-size:0.84rem;" data-sta-ttl>${sta.ttl > 0 ? `TTL ${esc(sta.ttl)} <span class="pill accent" style="margin-left:5px;">Spoofed</span>` : 'Default <span class="pill" style="margin-left:5px;">Pass-through</span>'}</span></div>
                 <div class="kv-row"><span class="kv-k">Uptime</span><span class="kv-v" data-sta-uptime>${sta.wwanUp ? esc(fmtUptime(sta.uptime)) : '—'}</span></div>
               </div>
             </div>
@@ -131,6 +171,21 @@ export const wifiClientView = {
             <button type="button" class="tab-btn ${activeTab === 'portal' ? 'active' : ''}" data-tab="portal">Captive Portal & MAC Clone</button>
           </div>
 
+          ${activeTab === 'nearby' || activeTab === 'saved' ? `
+            <details style="margin-bottom:12px; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius-sm); padding:8px 12px;">
+              <summary style="cursor:pointer; font-size:0.82rem; font-weight:600; color:var(--text-muted); user-select:none;">
+                Client TTL Guide — Which OS preset has the best chance of success?
+              </summary>
+              <div class="hint" style="margin-top:8px; line-height:1.5;">
+                <strong>Default OS TTLs:</strong> macOS, iOS, Android, Linux, and ChromeOS all default to <code>64</code>; Windows 10/11 defaults to <code>128</code>. Every router hop subtracts <code>1</code>.<br>
+                • <strong><code>65</code> (iOS / Android / macOS + 1) — ★ Best for Phone Hotspots &amp; Carriers:</strong> Your phone subtracts 1 hop, so packets hit the cellular carrier at <code>64</code> (identical to native on-device phone traffic). Pair with WireGuard VPN for maximum carrier bypass.<br>
+                • <strong><code>64</code> (macOS / Linux / iOS / Android Direct) — ★ Best for Hotel / Airport Wi-Fi:</strong> Makes all devices behind Pocket-AP leave the router at uniform <code>64</code>, hiding the extra NAT hop and eliminating mixed-OS (63/127) fingerprints.<br>
+                • <strong><code>63</code> (macOS / Linux / iOS / Android − 1) &amp; <code>127</code> (Windows − 1):</strong> Standard single-hop OS values; normalizes all LAN devices behind one consistent OS signature (<code>63</code> or <code>127</code>) when upstream networks expect 1 hop or block mixed TTLs.<br>
+                • <strong><code>128</code> (Windows Direct):</strong> Makes all devices behind Pocket-AP appear as a single directly attached Windows PC.
+              </div>
+            </details>
+          ` : ''}
+
           <!-- TAB 1: RaspAP-style Nearby Wi-Fi Card Grid -->
           ${activeTab === 'nearby' ? `
             ${scanError ? `<div class="banner crit">${esc(scanError)}</div>` : ''}
@@ -158,6 +213,9 @@ export const wifiClientView = {
                   const macVal = draftMacs.has(dKey)
                     ? draftMacs.get(dKey)
                     : (saved?.macaddr || (isConnected ? sta.customMac : '') || '');
+                  const ttlVal = draftTtls.has(dKey)
+                    ? draftTtls.get(dKey)
+                    : (saved?.ttl ?? (isConnected ? sta.ttl : 0) ?? 0);
                   const keyVal = draftKeys.has(dKey) ? draftKeys.get(dKey) : (saved?.key || '');
                   return `
                     <form class="wifi-card ${isConnected ? 'connected' : ''}" data-join-idx="${idx}" data-draft-key="${esc(dKey)}">
@@ -202,6 +260,8 @@ export const wifiClientView = {
                         </div>
                       </div>
 
+                      ${renderTtlFieldHtml(ttlVal, isOwn)}
+
                       <div class="wifi-card-actions">
                         <button type="submit" class="btn btn-sm btn-primary" ${isOwn ? 'disabled' : ''}>
                           ${isConnected ? 'Reconnect' : 'Connect'}
@@ -229,6 +289,7 @@ export const wifiClientView = {
                   const isConnected = sta.wwanUp && sta.ssid === p.ssid;
                   const dKey = cardDraftKey(p.ssid, p.radioId);
                   const macVal = draftMacs.has(dKey) ? draftMacs.get(dKey) : (p.macaddr || '');
+                  const ttlVal = draftTtls.has(dKey) ? draftTtls.get(dKey) : (p.ttl || 0);
                   return `
                     <form class="wifi-card ${isConnected ? 'connected' : ''}" data-saved-form="${idx}" data-draft-key="${esc(dKey)}">
                       <div class="wifi-card-head">
@@ -251,6 +312,7 @@ export const wifiClientView = {
                           <button type="button" class="btn btn-sm btn-icon" data-clear-card-mac title="Reset to factory MAC" aria-label="Reset to factory MAC">&times;</button>
                         </div>
                       </div>
+                      ${renderTtlFieldHtml(ttlVal, false)}
                       <div class="wifi-card-actions">
                         <button type="submit" class="btn btn-sm btn-primary" data-connect-saved="${idx}">${isConnected ? 'Reconnect' : 'Connect'}</button>
                         <button type="button" class="btn btn-sm btn-danger" data-del-saved="${idx}">Delete</button>
@@ -389,9 +451,44 @@ export const wifiClientView = {
       if (!dKey) return;
       const macEl = form.querySelector('input[name="macaddr"]');
       const keyEl = form.querySelector('input[name="key"]');
+      const ttlSel = form.querySelector('select[name="ttl_preset"]');
+      const ttlCust = form.querySelector('input[name="ttl_custom"]');
       if (macEl) draftMacs.set(dKey, macEl.value);
       if (keyEl && !keyEl.disabled) draftKeys.set(dKey, keyEl.value);
+      if (ttlSel) {
+        const v = ttlSel.value === 'custom' ? Number(ttlCust?.value || 0) : Number(ttlSel.value || 0);
+        draftTtls.set(dKey, Number.isFinite(v) ? v : 0);
+      }
     };
+    const syncTtlBadge = (fieldEl) => {
+      const sel = fieldEl?.querySelector('select[name="ttl_preset"]');
+      const cust = fieldEl?.querySelector('input[name="ttl_custom"]');
+      const badge = fieldEl?.querySelector('[data-ttl-badge]');
+      if (!sel || !badge) return;
+      if (cust) cust.style.display = sel.value === 'custom' ? 'block' : 'none';
+      const n = sel.value === 'custom' ? Number(cust?.value || 0) : Number(sel.value || 0);
+      if (n > 0) {
+        badge.textContent = `TTL ${n}`;
+        badge.style.color = 'var(--accent)';
+        badge.style.fontWeight = '600';
+      } else {
+        badge.textContent = 'Default';
+        badge.style.color = '';
+        badge.style.fontWeight = '';
+      }
+    };
+    container.querySelectorAll('select[name="ttl_preset"]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        syncTtlBadge(sel.closest('.field'));
+        saveCardDraft(sel);
+      });
+    });
+    container.querySelectorAll('input[name="ttl_custom"]').forEach((input) => {
+      input.addEventListener('input', () => {
+        syncTtlBadge(input.closest('.field'));
+        saveCardDraft(input);
+      });
+    });
     container.querySelectorAll('[data-gen-mac]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const field = btn.closest('.field');
@@ -446,8 +543,12 @@ export const wifiClientView = {
 
     const notifyJoinResult = (net, info) => {
       if (!info) return;
-      if (info.macaddr) {
-        pushToast(`Connecting to "${net.ssid}" with custom Client MAC ${info.macaddr}.`, 'info', 5000);
+      if (info.macaddr || info.ttl) {
+        const extras = [
+          info.macaddr ? `MAC ${info.macaddr}` : '',
+          info.ttl ? `TTL ${info.ttl}` : ''
+        ].filter(Boolean).join(' · ');
+        pushToast(`Connecting to "${net.ssid}" (${extras}).`, 'info', 5500);
       }
       if (info.sharedWithAp) {
         const synced = [
@@ -463,8 +564,9 @@ export const wifiClientView = {
     };
 
     // Helper to upsert profile in /etc/pocket-ap/wifi-profiles.json
-    const upsertProfile = async (net, key, macaddr = '') => {
+    const upsertProfile = async (net, key, macaddr = '', ttl = 0) => {
       const cleanMac = normalizeUnicastMac(macaddr);
+      const cleanTtl = normalizeTtl(ttl);
       const next = savedProfiles.filter((p) => !(p.ssid === net.ssid && p.radioId === net.radioId));
       next.unshift({
         ssid: net.ssid,
@@ -477,6 +579,7 @@ export const wifiClientView = {
         locked: !!net.locked,
         bssid: net.bssid || '',
         macaddr: cleanMac,
+        ttl: cleanTtl,
         savedAt: Math.floor(Date.now() / 1000)
       });
       await saveWifiProfiles(next).catch(() => {});
@@ -496,13 +599,16 @@ export const wifiClientView = {
         submitBtn.textContent = 'Connecting…';
         try {
           const cleanMac = normalizeUnicastMac(rawMac);
+          const cleanTtl = readFormTtl(form);
           const dKey = cardDraftKey(net.ssid, net.radioId);
           draftMacs.delete(dKey);
           draftKeys.delete(dKey);
-          await upsertProfile(net, key, cleanMac);
-          const info = await joinWifiRepeater(net, key, { macaddr: cleanMac });
+          draftTtls.delete(dKey);
+          await upsertProfile(net, key, cleanMac, cleanTtl);
+          const info = await joinWifiRepeater(net, key, { macaddr: cleanMac, ttl: cleanTtl });
           notifyJoinResult(net, info);
-          openRollback(`Join upstream Wi-Fi "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
+          const tag = [cleanMac ? `MAC ${cleanMac}` : '', cleanTtl ? `TTL ${cleanTtl}` : ''].filter(Boolean).join(', ');
+          openRollback(`Join upstream Wi-Fi "${net.ssid}"${tag ? ` (${tag})` : ''}`, 90);
           setTimeout(refresh, 3000);
         } catch (err) {
           pushToast(err.message || 'Failed to join network.', 'crit');
@@ -521,14 +627,17 @@ export const wifiClientView = {
         if (!net || !form) return;
         try {
           const cleanMac = normalizeUnicastMac(form.macaddr ? form.macaddr.value : '');
+          const cleanTtl = readFormTtl(form);
           const dKey = cardDraftKey(net.ssid, net.radioId);
           draftMacs.delete(dKey);
           draftKeys.delete(dKey);
-          await upsertProfile(net, form.key.value, cleanMac);
-          pushToast(`Saved "${net.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''} to Known Networks.`, 'good');
+          draftTtls.delete(dKey);
+          await upsertProfile(net, form.key.value, cleanMac, cleanTtl);
+          const tag = [cleanMac ? `MAC ${cleanMac}` : '', cleanTtl ? `TTL ${cleanTtl}` : ''].filter(Boolean).join(', ');
+          pushToast(`Saved "${net.ssid}"${tag ? ` (${tag})` : ''} to Known Networks.`, 'good');
           refresh();
         } catch (err) {
-          pushToast(err.message || 'Invalid MAC address.', 'crit');
+          pushToast(err.message || 'Invalid MAC or TTL value.', 'crit');
         }
       });
     });
@@ -547,14 +656,18 @@ export const wifiClientView = {
         btn.textContent = 'Connecting…';
         try {
           const cleanMac = normalizeUnicastMac(rawMac);
-          draftMacs.delete(cardDraftKey(p.ssid, p.radioId));
-          if (cleanMac !== (p.macaddr || '')) {
-            const next = savedProfiles.map((item, i) => (i === idx ? { ...item, macaddr: cleanMac } : item));
+          const cleanTtl = readFormTtl(form);
+          const dKey = cardDraftKey(p.ssid, p.radioId);
+          draftMacs.delete(dKey);
+          draftTtls.delete(dKey);
+          if (cleanMac !== (p.macaddr || '') || cleanTtl !== Number(p.ttl || 0)) {
+            const next = savedProfiles.map((item, i) => (i === idx ? { ...item, macaddr: cleanMac, ttl: cleanTtl } : item));
             await saveWifiProfiles(next).catch(() => {});
           }
-          const info = await joinWifiRepeater(p, p.key || '', { macaddr: cleanMac });
+          const info = await joinWifiRepeater(p, p.key || '', { macaddr: cleanMac, ttl: cleanTtl });
           notifyJoinResult(p, info);
-          openRollback(`Switch Wi-Fi repeater to "${p.ssid}"${cleanMac ? ` (MAC ${cleanMac})` : ''}`, 90);
+          const tag = [cleanMac ? `MAC ${cleanMac}` : '', cleanTtl ? `TTL ${cleanTtl}` : ''].filter(Boolean).join(', ');
+          openRollback(`Switch Wi-Fi repeater to "${p.ssid}"${tag ? ` (${tag})` : ''}`, 90);
           setTimeout(refresh, 3000);
         } catch (err) {
           pushToast(err.message, 'crit');
@@ -716,6 +829,12 @@ export const wifiClientView = {
     const macEl = container.querySelector('[data-sta-mac]');
     if (macEl) {
       macEl.innerHTML = `${esc(sta.liveMac || sta.customMac || '—')}${sta.customMac ? ' <span class="pill accent" style="margin-left:5px;">Custom</span>' : sta.liveMac ? ' <span class="pill" style="margin-left:5px;">Factory</span>' : ''}`;
+    }
+    const ttlEl = container.querySelector('[data-sta-ttl]');
+    if (ttlEl) {
+      ttlEl.innerHTML = sta.ttl > 0
+        ? `TTL ${esc(sta.ttl)} <span class="pill accent" style="margin-left:5px;">Spoofed</span>`
+        : 'Default <span class="pill" style="margin-left:5px;">Pass-through</span>';
     }
     const upEl = container.querySelector('[data-sta-uptime]');
     if (upEl) upEl.textContent = sta.wwanUp ? fmtUptime(sta.uptime) : '—';

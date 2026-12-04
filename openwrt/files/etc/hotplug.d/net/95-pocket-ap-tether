@@ -1,0 +1,25 @@
+#!/bin/sh
+# Pocket-AP Plug-and-Play USB Smartphone Tethering hotplug hook (iOS ipheth + Android RNDIS/NCM/CDC)
+[ -n "${INTERFACE:-}" ] || exit 0
+case "$INTERFACE" in
+	lo|eth0|eth1|br-*|phy*|wg*|tailscale*) exit 0 ;;
+esac
+[ -x /usr/libexec/pocket-ap-tether ] || exit 0
+
+if [ "${ACTION:-}" = "add" ]; then
+	DRV=""
+	if [ -L "/sys/class/net/${INTERFACE}/device/driver" ]; then
+		DRV="$(basename "$(readlink "/sys/class/net/${INTERFACE}/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+	fi
+	case "$DRV" in
+		ipheth|rndis_host|cdc_ncm|cdc_ether)
+			( sleep 1; /usr/libexec/pocket-ap-tether attach "$INTERFACE" >/dev/null 2>&1 ) &
+			;;
+	esac
+elif [ "${ACTION:-}" = "remove" ]; then
+	CUR_DEV="$(uci -q get network.tethering.device 2>/dev/null || true)"
+	if [ "$CUR_DEV" = "$INTERFACE" ]; then
+		( /usr/libexec/pocket-ap-tether detach "$INTERFACE" >/dev/null 2>&1 ) &
+	fi
+fi
+exit 0

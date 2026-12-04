@@ -81,6 +81,22 @@ export function normalizeUnicastMac(mac) {
   return raw;
 }
 
+/**
+ * Normalize & validate an optional outbound IPv4 TTL / IPv6 Hop-Limit (0 = Off, 1..255).
+ */
+export function normalizeTtl(val) {
+  const s = String(val ?? '').trim();
+  if (!s || s === '0') return 0;
+  if (!/^\d+$/.test(s)) {
+    throw new Error('TTL must be a whole number between 1 and 255 (or Off).');
+  }
+  const n = Number(s);
+  if (!Number.isInteger(n) || n < 1 || n > 255) {
+    throw new Error('TTL must be between 1 and 255.');
+  }
+  return n;
+}
+
 // ---- AP+STA Same-Radio Concurrency Helpers ---------------------------------
 
 export function isDfsChannel(ch) {
@@ -446,7 +462,8 @@ export async function fetchSnapshot() {
     ipv4: wwanIface?.['ipv4-address']?.[0]?.address || null,
     netmask: wwanIface?.['ipv4-address']?.[0] ? cidrToNetmask(wwanIface['ipv4-address'][0].mask) : null,
     gateway: (wwanIface?.route ?? []).find((r) => r.target === '0.0.0.0')?.nexthop || null,
-    uptime: wwanIface?.uptime || 0
+    uptime: wwanIface?.uptime || 0,
+    ttl: Number(telemetry?.ttl?.wwan_ttl || 0)
   };
 
   // ---- 2. Interfaces & Travel Router Uplink Classification -----------------
@@ -454,7 +471,10 @@ export async function fetchSnapshot() {
   const wanIface = ifaces.find((i) => i.interface === 'wan') || null;
 
   const tetherIface = ifaces.find((i) =>
-    i.up && /^(usb|rndis|ncm|eth[2-9]|tether)/i.test(i.l3_device || i.device || i.interface)
+    i.up && (
+      i.interface === 'tethering' ||
+      /^(usb|rndis|ncm|eth[2-9]|tether)/i.test(i.l3_device || i.device || i.interface)
+    )
   ) || null;
 
   const cellularIface = ifaces.find((i) =>
@@ -472,11 +492,11 @@ export async function fetchSnapshot() {
   // Determine primary active WAN (whichever has default route 0.0.0.0)
   const defaultRouteIface =
     ifaces.find((i) => i.up && (i.route ?? []).some((r) => r.target === '0.0.0.0' && r.mask === 0)) ||
-    (ethWanUp ? wanIface : repeaterUp ? wwanIface : tetherIface || cellularIface || wanIface);
+    (ethWanUp ? wanIface : tetherUp ? tetherIface : repeaterUp ? wwanIface : cellularIface || wanIface);
 
   const primaryUplinkType =
-    defaultRouteIface?.interface === 'wwan' || (repeaterUp && !ethWanUp) ? 'repeater' :
     (tetherIface && defaultRouteIface?.interface === tetherIface.interface) ? 'tethering' :
+    defaultRouteIface?.interface === 'wwan' || (repeaterUp && !ethWanUp && !tetherUp) ? 'repeater' :
     (cellularIface && defaultRouteIface?.interface === cellularIface.interface) ? 'cellular' :
     ethWanUp ? 'ethernet' : 'none';
 
@@ -716,6 +736,11 @@ export async function fetchSnapshot() {
     landing: telemetry?.landing ?? { mode: 'luci', luci_url: '/cgi-bin/luci/', pocket_ap_url: '/pocket-ap/' },
     portal: telemetry?.portal ?? { active: false, wwan_up: repeaterUp, online: false, portal_detected: false },
     hwSwitch: telemetry?.hw_switch ?? { supported: false, position: 'unknown', action: 'none', wg_iface: 'wg0', vpn_killswitch: false, invert: false, last: { at: 0, state: '', action: '', result: '' } },
+    ttl: telemetry?.ttl ?? { wwan_ttl: 0, tether_ttl: 0, active: false },
+    tether: {
+      ...(telemetry?.tether ?? { installed: false, kmods: {}, usbmuxd_installed: false, usbmuxd_running: false, state: 'idle', uci_disabled: false, uci_device: '', netdev: null, usb_devices: [] }),
+      iface: ifaces.find((i) => i.interface === 'tethering') || tetherIface || null
+    },
     clientSurveyRunning: !!telemetry?.client_survey_running,
     adblock: {
       active: aghActive,
@@ -1032,6 +1057,8 @@ export async function joinWifiRepeater(network, key, options = {}) {
   }
   const rawMac = options.macaddr !== undefined ? options.macaddr : (network.macaddr || '');
   const cleanMac = normalizeUnicastMac(rawMac);
+  const rawTtl = options.ttl !== undefined ? options.ttl : (network.ttl || 0);
+  const cleanTtl = normalizeTtl(rawTtl);
 
   const [netUciRaw, wUciRaw, liveWireless] = await Promise.all([
     uciGet('network').catch(() => ({ values: {} })),
@@ -1144,6 +1171,9 @@ export async function joinWifiRepeater(network, key, options = {}) {
 
   await uciApplyRollback(95);
 
+  // Apply (or clear) outbound TTL/Hop-Limit spoofing for Wi-Fi Client (`wwan`)
+  await setTtlConfig({ wwan_ttl: cleanTtl }).catch(() => {});
+
   if (apOnRadio) {
     setTimeout(() => { syncApSta(network.radioId, { noUci: true }).catch(() => {}); }, 5000);
   }
@@ -1154,7 +1184,8 @@ export async function joinWifiRepeater(network, key, options = {}) {
     adjustedHtmode,
     inheritedCountry,
     isDfs: isDfsChannel(network.channel),
-    macaddr: cleanMac
+    macaddr: cleanMac,
+    ttl: cleanTtl
   };
 }
 
@@ -1420,6 +1451,17 @@ export function refreshAdguardFilters() {
 
 export function setupAdguardHome() {
   return ubusCall('pocket-ap', 'agh_setup', {});
+}
+
+export function setTtlConfig({ wwan_ttl, tether_ttl }) {
+  const params = {};
+  if (wwan_ttl !== undefined) params.wwan_ttl = normalizeTtl(wwan_ttl);
+  if (tether_ttl !== undefined) params.tether_ttl = normalizeTtl(tether_ttl);
+  return ubusCall('pocket-ap', 'ttl_set', params);
+}
+
+export function controlUsbTethering(action) {
+  return ubusCall('pocket-ap', 'tether_control', { action });
 }
 
 export function runDiagnostic(action, target = '1.1.1.1') {

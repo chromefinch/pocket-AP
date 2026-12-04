@@ -1,0 +1,166 @@
+#!/bin/sh
+# Pocket-AP Plug-and-Play USB Smartphone Tethering Helper (iOS ipheth + Android RNDIS/NCM/CDC)
+# Automatically binds plugged-in smartphone USB network interfaces to OpenWrt `network.tethering`
+# and wires them into the masqueraded `wan` firewall zone.
+
+set -u
+
+is_tether_driver() {
+	case "$1" in
+		ipheth|rndis_host|cdc_ncm|cdc_ether) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+get_netdev_driver() {
+	_dev="$1"
+	[ -L "/sys/class/net/${_dev}/device/driver" ] || return 1
+	basename "$(readlink "/sys/class/net/${_dev}/device/driver" 2>/dev/null)" 2>/dev/null
+}
+
+find_tether_netdev() {
+	for p in /sys/class/net/*; do
+		_d="$(basename "$p")"
+		case "$_d" in
+			lo|eth0|eth1|br-*|phy*|wg*|tailscale*) continue ;;
+		esac
+		_drv="$(get_netdev_driver "$_d" || true)"
+		if [ -n "$_drv" ] && is_tether_driver "$_drv"; then
+			echo "$_d"
+			return 0
+		fi
+	done
+	return 1
+}
+
+ensure_wan_zone() {
+	_i=0
+	while uci -q get "firewall.@zone[$_i]" >/dev/null 2>&1; do
+		_zname="$(uci -q get "firewall.@zone[$_i].name" || true)"
+		if [ "$_zname" = "wan" ]; then
+			_nets="$(uci -q get "firewall.@zone[$_i].network" || true)"
+			case " $_nets " in
+				*" tethering "*) return 0 ;;
+			esac
+			uci -q add_list "firewall.@zone[$_i].network=tethering"
+			uci -q commit firewall
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+			return 0
+		fi
+		_i=$((_i + 1))
+	done
+	return 0
+}
+
+ensure_usbmuxd() {
+	if [ -x /etc/init.d/usbmuxd ]; then
+		/etc/init.d/usbmuxd enable >/dev/null 2>&1 || true
+		pidof usbmuxd >/dev/null 2>&1 || /etc/init.d/usbmuxd start >/dev/null 2>&1 || true
+	fi
+}
+
+cmd_attach() {
+	DEV="${1:-}"
+	if [ -z "$DEV" ]; then
+		DEV="$(find_tether_netdev || true)"
+	fi
+	if [ -z "$DEV" ]; then
+		printf '{"ok":false,"error":"No USB tethering network interface detected"}\n'
+		return 1
+	fi
+	# Guard against ever binding built-in LAN/WAN/Wi-Fi interfaces
+	case "$DEV" in
+		lo|eth0|eth1|br-*|phy*|wg*)
+			printf '{"ok":false,"error":"Refused non-USB interface"}\n'
+			return 1
+			;;
+	esac
+	DRV="$(get_netdev_driver "$DEV" || true)"
+	if [ -n "$DRV" ] && ! is_tether_driver "$DRV"; then
+		printf '{"ok":false,"error":"Unsupported driver"}\n'
+		return 1
+	fi
+
+	ensure_usbmuxd
+
+	CUR_DEV="$(uci -q get network.tethering.device || true)"
+	CUR_PROTO="$(uci -q get network.tethering.proto || true)"
+	CUR_DIS="$(uci -q get network.tethering.disabled || true)"
+	CUR_SCID="$(uci -q get network.tethering.sendclientid || true)"
+
+	CHANGED=0
+	if [ "$CUR_PROTO" != "dhcp" ] || [ "$CUR_DEV" != "$DEV" ] || [ "$CUR_DIS" = "1" ] || [ "$CUR_SCID" != "hardware" ]; then
+		uci -q set network.tethering=interface
+		uci -q set network.tethering.proto='dhcp'
+		uci -q set "network.tethering.device=$DEV"
+		uci -q set network.tethering.sendclientid='hardware'
+		uci -q set network.tethering.disabled='0'
+		uci -q set network.tethering.metric='10'
+		uci -q commit network
+		CHANGED=1
+	fi
+
+	ensure_wan_zone
+
+	if [ "$CHANGED" = "1" ]; then
+		ubus call network reload >/dev/null 2>&1 || true
+	fi
+	ifup tethering >/dev/null 2>&1 || true
+	[ -x /usr/libexec/pocket-ap-ttl ] && /usr/libexec/pocket-ap-ttl apply >/dev/null 2>&1 || true
+
+	logger -t pocket-ap-tether "USB tethering attached on ${DEV} (${DRV:-usb})"
+	printf '{"ok":true,"device":"%s","driver":"%s"}\n' "$DEV" "${DRV:-usb}"
+}
+
+cmd_detach() {
+	DEV="${1:-}"
+	ifdown tethering >/dev/null 2>&1 || true
+	logger -t pocket-ap-tether "USB tethering detached (${DEV:-usb})"
+	printf '{"ok":true,"detached":true}\n'
+}
+
+cmd_enable() {
+	ensure_usbmuxd
+	DEV="$(find_tether_netdev || true)"
+	if [ -n "$DEV" ]; then
+		cmd_attach "$DEV"
+		return $?
+	fi
+	if uci -q get network.tethering >/dev/null 2>&1; then
+		uci -q set network.tethering.disabled='0'
+		uci -q commit network
+		ubus call network reload >/dev/null 2>&1 || true
+		ifup tethering >/dev/null 2>&1 || true
+	fi
+	printf '{"ok":true,"enabled":true,"waiting_for_device":true}\n'
+}
+
+cmd_disable() {
+	ifdown tethering >/dev/null 2>&1 || true
+	if uci -q get network.tethering >/dev/null 2>&1; then
+		uci -q set network.tethering.disabled='1'
+		uci -q commit network
+		ubus call network reload >/dev/null 2>&1 || true
+	fi
+	printf '{"ok":true,"enabled":false}\n'
+}
+
+cmd_restart_usbmuxd() {
+	if [ -x /etc/init.d/usbmuxd ]; then
+		/etc/init.d/usbmuxd enable >/dev/null 2>&1 || true
+		/etc/init.d/usbmuxd restart >/dev/null 2>&1 || true
+		printf '{"ok":true,"restarted":true}\n'
+		return 0
+	fi
+	printf '{"ok":false,"error":"usbmuxd is not installed"}\n'
+	return 1
+}
+
+case "${1:-attach}" in
+	attach)          cmd_attach "${2:-}" ;;
+	detach)          cmd_detach "${2:-}" ;;
+	enable)          cmd_enable ;;
+	disable)         cmd_disable ;;
+	restart_usbmuxd) cmd_restart_usbmuxd ;;
+	*)               echo '{"ok":false,"error":"unknown action"}' >&2; exit 1 ;;
+esac

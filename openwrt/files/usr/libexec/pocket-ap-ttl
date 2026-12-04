@@ -1,0 +1,95 @@
+#!/bin/sh
+# Pocket-AP Outbound TTL / IPv6 Hop-Limit Spoofing Helper (OpenWrt firewall4 / nftables)
+# Manages /etc/nftables.d/95-pocket-ap-ttl.nft so outbound packets on Wi-Fi Client (wwan)
+# and/or USB Smartphone Tethering rewrite IPv4 TTL & IPv6 Hop-Limit cleanly across fw4 reloads.
+
+set -u
+
+CFG_FILE="/etc/pocket-ap/ttl.json"
+NFT_FILE="/etc/nftables.d/95-pocket-ap-ttl.nft"
+
+clamp_ttl() {
+	_v="${1:-0}"
+	case "$_v" in
+		''|*[!0-9]*) echo 0; return ;;
+	esac
+	if [ "$_v" -le 0 ]; then
+		echo 0
+	elif [ "$_v" -gt 255 ]; then
+		echo 255
+	else
+		echo "$_v"
+	fi
+}
+
+read_cfg() {
+	WWAN_TTL=0
+	TETHER_TTL=0
+	if [ -r "$CFG_FILE" ]; then
+		RAW="$(cat "$CFG_FILE" 2>/dev/null || echo '{}')"
+		W="$(printf '%s' "$RAW" | jsonfilter -e '@.wwan_ttl' 2>/dev/null || echo 0)"
+		T="$(printf '%s' "$RAW" | jsonfilter -e '@.tether_ttl' 2>/dev/null || echo 0)"
+		WWAN_TTL="$(clamp_ttl "$W")"
+		TETHER_TTL="$(clamp_ttl "$T")"
+	fi
+}
+
+cmd_apply() {
+	read_cfg
+	mkdir -p /etc/nftables.d
+
+	if [ "$WWAN_TTL" -eq 0 ] && [ "$TETHER_TTL" -eq 0 ]; then
+		if [ -f "$NFT_FILE" ]; then
+			rm -f "$NFT_FILE"
+			/etc/init.d/firewall reload >/dev/null 2>&1 || true
+		fi
+		nft flush chain inet fw4 pocket_ap_ttl_post >/dev/null 2>&1 || true
+		nft delete chain inet fw4 pocket_ap_ttl_post >/dev/null 2>&1 || true
+		printf '{"ok":true,"active":false,"wwan_ttl":0,"tether_ttl":0}\n'
+		return 0
+	fi
+
+	TMP_NFT="${NFT_FILE}.tmp"
+	{
+		echo "# Managed by Pocket-AP TTL / Hop-Limit Spoofing (do not edit manually)"
+		echo "chain pocket_ap_ttl_post {"
+		echo "    type filter hook postrouting priority mangle; policy accept;"
+		if [ "$WWAN_TTL" -gt 0 ]; then
+			echo "    oifname \"phy*-sta*\" ip ttl set $WWAN_TTL"
+			echo "    oifname \"phy*-sta*\" ip6 hoplimit set $WWAN_TTL"
+		fi
+		if [ "$TETHER_TTL" -gt 0 ]; then
+			TDEV="$(uci -q get network.tethering.device 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)"
+			case "$TDEV" in
+				''|eth0|eth1|eth2|eth3|br-*|usb*|phy*|wg*|lo)
+					echo "    oifname { \"usb*\", \"eth2\", \"eth3\" } ip ttl set $TETHER_TTL"
+					echo "    oifname { \"usb*\", \"eth2\", \"eth3\" } ip6 hoplimit set $TETHER_TTL"
+					;;
+				*)
+					echo "    oifname { \"usb*\", \"eth2\", \"eth3\", \"$TDEV\" } ip ttl set $TETHER_TTL"
+					echo "    oifname { \"usb*\", \"eth2\", \"eth3\", \"$TDEV\" } ip6 hoplimit set $TETHER_TTL"
+					;;
+			esac
+		fi
+		echo "}"
+	} > "$TMP_NFT"
+
+	mv -f "$TMP_NFT" "$NFT_FILE"
+	chmod 644 "$NFT_FILE"
+	/etc/init.d/firewall reload >/dev/null 2>&1 || true
+	logger -t pocket-ap-ttl "Applied outbound TTL rules (wwan_ttl=$WWAN_TTL tether_ttl=$TETHER_TTL)"
+	printf '{"ok":true,"active":true,"wwan_ttl":%s,"tether_ttl":%s}\n' "$WWAN_TTL" "$TETHER_TTL"
+}
+
+cmd_status() {
+	read_cfg
+	ACTIVE="false"
+	[ -f "$NFT_FILE" ] && { [ "$WWAN_TTL" -gt 0 ] || [ "$TETHER_TTL" -gt 0 ]; } && ACTIVE="true"
+	printf '{"ok":true,"active":%s,"wwan_ttl":%s,"tether_ttl":%s}\n' "$ACTIVE" "$WWAN_TTL" "$TETHER_TTL"
+}
+
+case "${1:-status}" in
+	apply)  cmd_apply ;;
+	status) cmd_status ;;
+	*)      echo '{"ok":false,"error":"unknown action"}' >&2; exit 1 ;;
+esac

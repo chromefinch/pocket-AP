@@ -54,10 +54,10 @@ rssh() {
 }
 
 # 1. Deploy static web apps to /www/pocket-ap and /www/speedtest (never touches /www/index.html or LuCI)
-rssh 'mkdir -p /www/pocket-ap /www/speedtest /www/cgi-bin /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/rc.button /etc/init.d'
+rssh 'mkdir -p /www/pocket-ap /www/speedtest /www/cgi-bin /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/hotplug.d/net /etc/rc.button /etc/init.d'
 tar -C "${ROOT_DIR}/www" -cf - pocket-ap speedtest | rssh 'rm -rf /www/pocket-ap /www/speedtest && tar -C /www -xf - && chown -R root:root /www/pocket-ap /www/speedtest'
 
-# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, OpenSpeedTest CGI/init, and hardware switch handler
+# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, TTL/tethering helpers, OpenSpeedTest CGI/init, and hardware switch handler
 tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/share/rpcd/acl.d/pocket-ap.json \
   usr/share/rpcd/ucode/pocket-ap \
@@ -66,19 +66,22 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/libexec/pocket-ap-switch \
   usr/libexec/pocket-ap-adguard \
   usr/libexec/pocket-ap-client-survey \
+  usr/libexec/pocket-ap-ttl \
+  usr/libexec/pocket-ap-tether \
   www/cgi-bin/ost-upload \
   etc/init.d/pocket-ap-speedtest \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
   etc/hotplug.d/iface/97-pocket-ap-adguard \
+  etc/hotplug.d/net/95-pocket-ap-tether \
   | rssh 'tar -C / -xf -'
 
-# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + OpenSpeedTest, and reload rpcd
+# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + USB tethering + OpenSpeedTest, and reload rpcd
 rssh '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
 
   if [ ! -f /usr/lib/ucode/socket.so ]; then
     echo "==> Installing ucode-mod-socket..."
@@ -111,6 +114,28 @@ rssh '
   if [ -x /usr/bin/AdGuardHome ]; then
     echo "==> Configuring AdGuard Home (127.0.0.1:5353 + Web UI :3000)..."
     /usr/libexec/pocket-ap-adguard setup || echo "WARN: AdGuard Home setup returned non-zero"
+  fi
+
+  if [ ! -x /usr/sbin/usbmuxd ] || [ ! -d /sys/module/ipheth ] || [ ! -d /sys/module/rndis_host ] || [ ! -d /sys/module/cdc_ncm ] || [ ! -d /sys/module/cdc_ether ]; then
+    echo "==> Ensuring USB Smartphone Tethering packages (iOS ipheth/usbmuxd & Android rndis/cdc_ncm/cdc_ether)..."
+    if [ -x /usr/bin/apk ]; then
+      apk add kmod-usb-net-ipheth usbmuxd kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether >/dev/null 2>&1 || \
+        (apk update && apk add kmod-usb-net-ipheth usbmuxd kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether) || \
+        echo "WARN: apk add usb tethering packages failed (offline?)"
+    elif [ -x /bin/opkg ]; then
+      opkg update && opkg install kmod-usb-net-ipheth usbmuxd kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether || \
+        echo "WARN: opkg install usb tethering packages failed (offline?)"
+    fi
+    for _mod in ipheth rndis_host cdc_ncm cdc_ether; do
+      modprobe "$_mod" 2>/dev/null || true
+    done
+  fi
+  if [ -x /etc/init.d/usbmuxd ]; then
+    /etc/init.d/usbmuxd enable >/dev/null 2>&1 || true
+    /etc/init.d/usbmuxd start >/dev/null 2>&1 || true
+  fi
+  if [ -f /etc/pocket-ap/ttl.json ]; then
+    /usr/libexec/pocket-ap-ttl apply >/dev/null 2>&1 || true
   fi
 
   echo "==> Enabling OpenSpeedTest RAM payload (/www/speedtest/)..."
