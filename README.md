@@ -39,7 +39,7 @@ Because Pocket-AP is architecture-independent (`ucode`, `ubus`, `firewall4`, van
 | **GL.iNet GL-MT1300 (Beryl) / GL-AR750S** | `ramips` / `ath79` | Partial (untested) | Core UI should work; tight RAM/flash for AdGuard Home & OpenSpeedTest payload |
 | **Raspberry Pi 4 / 5 / x86_64 (OpenWrt)** | `bcm27xx` / `x86` | Likely (untested) | Full networking/VPN/tethering/AdGuard/SpeedTest; Wi-Fi features depend on Wi-Fi adapter driver |
 
-*Hardware-specific notes: the physical side-switch handler (`BTN_0`) and board SVG are currently specific to the GL-MT3000 (other boards fall back to a generic graphic). Stock GL.iNet vendor firmware based on older OpenWrt/`iptables` is not supported.*
+*Hardware-specific notes: the physical side-switch handler (`BTN_0`) is specific to the GL-MT3000. The dashboard auto-selects matching CAD-style vector illustrations by OpenWrt `board_name` for the GL-MT3000, GL-AXT1800, GL-MT6000, GL-MV1000/MT2500 (Brume), GL-A1300/AR750S/MT1300, Cudy TR3000, OpenWrt One, and Raspberry Pi (falling back to a generic isometric router graphic for other boards). Stock GL.iNet vendor firmware based on older OpenWrt/`iptables` is not supported.*
 
 ## Quick Start
 

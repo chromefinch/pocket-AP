@@ -73,7 +73,7 @@ pocket-ap/
 │           │   └── store.js                         # Reactive pub/sub state store (snapshot, route, theme, toasts, rollback)
 │           ├── utils/
 │           │   ├── dom.js                           # XSS-safe HTML helpers, formatters (bytes, uptime, dBm, bars)
-│           │   ├── devices.js                       # Isometric CAD SVGs keyed by OpenWrt board_name (GL-MT3000, generic)
+│           │   ├── devices.js                       # Isometric CAD SVGs auto-matched by OpenWrt board_name (GL-MT3000, GL-AXT1800, GL-MT6000, Brume, Slate, Cudy TR3000, OpenWrt One, RPi, generic)
 │           │   └── qr.js                            # Zero-dependency Wi-Fi QR code SVG encoder (WIFI:T:WPA;...)
 │           ├── components/
 │           │   ├── sidebar.js                       # RaspAP-style sidebar with live AP/RAM/Temp LEDs & mobile drawer
