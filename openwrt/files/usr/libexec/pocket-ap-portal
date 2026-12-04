@@ -95,9 +95,11 @@ get_wwan_info() {
 	WWAN_GW="$(printf '%s' "$WWAN_JSON" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -n 1 || true)"
 	WWAN_DNS="$(printf '%s' "$WWAN_JSON" | jsonfilter -e '@["dns-server"][*]' 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
 	WWAN_SEARCH="$(printf '%s' "$WWAN_JSON" | jsonfilter -e '@["dns-search"][*]' 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+	WWAN_CAPPORT="$(sanitize_url "$(printf '%s' "$WWAN_JSON" | jsonfilter -e '@.data.captive_portal_uri' 2>/dev/null || true)")"
 }
 
 probe_portal() {
+	get_wwan_info
 	OUT=""
 	RC=1
 	if [ -x /bin/uclient-fetch ] || [ -x /usr/bin/uclient-fetch ]; then
@@ -114,6 +116,14 @@ probe_portal() {
 		ONLINE="true"
 	fi
 
+	# Multi-endpoint fallback: Google 204 check via curl if Firefox probe was inconclusive
+	if [ "$ONLINE" = "false" ] && [ -x /usr/bin/curl ]; then
+		G_CODE="$(curl -sS -4 --connect-timeout 4 --max-time 6 -o /dev/null -w '%{http_code}' http://connectivitycheck.gstatic.com/generate_204 2>/dev/null || echo 0)"
+		if [ "$G_CODE" = "204" ]; then
+			ONLINE="true"
+		fi
+	fi
+
 	# Extract redirect URL if captive portal intercepted the HTTP request
 	PORTAL_URL="$(printf '%s\n' "$OUT" | sed -nE 's/.*[Ll]ocation:[[:space:]]*(https?:\/\/[^[:space:]"'\''<>]+).*/\1/p' | head -n 1)"
 	if [ -z "$PORTAL_URL" ]; then
@@ -121,6 +131,9 @@ probe_portal() {
 	fi
 	if [ -z "$PORTAL_URL" ]; then
 		PORTAL_URL="$(printf '%s\n' "$OUT" | sed -nE 's/.*url=(https?:\/\/[^[:space:]"'\''<>]+).*/\1/ip' | head -n 1)"
+	fi
+	if [ -z "$PORTAL_URL" ] && [ -n "${WWAN_CAPPORT:-}" ]; then
+		PORTAL_URL="$WWAN_CAPPORT"
 	fi
 
 	PORTAL_URL="$(sanitize_url "$PORTAL_URL")"

@@ -2,7 +2,7 @@
 // and provides 1-click Start / Open Login Page / Restore Safeguards controls across all screens.
 
 import { esc, icon } from '../utils/dom.js';
-import { startPortalMode, stopPortalMode, probePortalMode } from '../api/openwrt.js';
+import { startPortalMode, stopPortalMode, probePortalMode, runPortalAutoLogin } from '../api/openwrt.js';
 import { pushToast } from '../state/store.js';
 
 function fmtRem(sec) {
@@ -27,7 +27,8 @@ export function renderPortalBanner(mount, state, { refresh }) {
 
   // Case 1: Temporary Captive Portal Exception is ACTIVE
   if (p.active) {
-    const loginUrl = safePortalUrl(p.portal_url);
+    const loginUrl = safePortalUrl(p.portal_url || snap?.portalAutoLogin?.last?.portal_url);
+    const alLast = snap?.portalAutoLogin?.last;
     const pills = [
       'DNS Rebind OFF',
       p.wwan_dns ? `WWAN DNS: ${p.wwan_dns}` : 'Using DHCP DNS',
@@ -46,6 +47,7 @@ export function renderPortalBanner(mount, state, { refresh }) {
             <span class="pill warn">Auto-reverts when online • ${esc(fmtRem(p.remaining_sec))} left</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="pb-autologin">Try Auto-Login</button>
             <a class="btn btn-sm btn-primary" href="${esc(loginUrl)}" target="_blank" rel="noopener noreferrer">
               ${icon('external', 'icon-sm')} Open Portal Login Page
             </a>
@@ -55,12 +57,29 @@ export function renderPortalBanner(mount, state, { refresh }) {
         </div>
         <div class="portal-banner-body">
           <span>Temporary travel exception running on router (watching every 5s for internet access):</span>
+          ${alLast?.result === 'manual_required' && alLast.summary ? `<div style="margin-top:4px; font-weight:600;">Auto-Login note: ${esc(alLast.summary)}</div>` : ''}
           <div class="portal-pills">
             ${pills.map((x) => `<span class="pill warn">${esc(x)}</span>`).join('')}
           </div>
         </div>
       </div>
     `;
+
+    mount.querySelector('#pb-autologin')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Trying Auto-Login…';
+      try {
+        const res = await runPortalAutoLogin(false);
+        const level = res?.ok ? 'good' : res?.result === 'manual_required' ? 'warn' : 'crit';
+        pushToast(res?.summary || 'Auto-login finished.', level, 7000);
+        refresh();
+      } catch (err) {
+        pushToast(`Auto-login failed: ${err.message}`, 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Try Auto-Login';
+      }
+    });
 
     mount.querySelector('#pb-probe')?.addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
@@ -101,6 +120,9 @@ export function renderPortalBanner(mount, state, { refresh }) {
             ${p.wwan_search ? `<span class="pill info">${esc(p.wwan_search)}</span>` : ''}
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="pb-autologin-now">
+              Try Auto-Login
+            </button>
             <button type="button" class="btn btn-sm btn-primary" id="pb-start">
               Enable Captive Portal Login Mode
             </button>
@@ -111,6 +133,25 @@ export function renderPortalBanner(mount, state, { refresh }) {
         </div>
       </div>
     `;
+
+    mount.querySelector('#pb-autologin-now')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Auto-Logging In…';
+      try {
+        const res = await runPortalAutoLogin(false);
+        const level = res?.ok ? 'good' : res?.result === 'manual_required' ? 'warn' : 'crit';
+        pushToast(res?.summary || 'Auto-login finished.', level, 7000);
+        if (res?.result === 'manual_required' && res.portal_url) {
+          window.open(safePortalUrl(res.portal_url), '_blank', 'noopener,noreferrer');
+        }
+        refresh();
+      } catch (err) {
+        pushToast(`Auto-login failed: ${err.message}`, 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Try Auto-Login';
+      }
+    });
 
     mount.querySelector('#pb-start')?.addEventListener('click', async (e) => {
       const btn = e.currentTarget;

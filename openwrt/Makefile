@@ -15,7 +15,7 @@ define Package/pocket-ap
   CATEGORY:=LuCI
   SUBMENU:=1. Collections
   TITLE:=Pocket-AP travel router web interface for OpenWrt
-  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome +ucode-mod-socket +kmod-wireguard +wireguard-tools +luci-proto-wireguard +kmod-usb-net-ipheth +usbmuxd +kmod-usb-net-rndis +kmod-usb-net-cdc-ncm +kmod-usb-net-cdc-ether
+  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome +ucode-mod-socket +curl +kmod-wireguard +wireguard-tools +luci-proto-wireguard +kmod-usb-net-ipheth +usbmuxd +kmod-usb-net-rndis +kmod-usb-net-cdc-ncm +kmod-usb-net-cdc-ether
   PKGARCH:=all
 endef
 
@@ -36,12 +36,14 @@ define Package/pocket-ap/install
 	$(INSTALL_BIN) ./files/www/cgi-bin/ost-upload $(1)/www/cgi-bin/ost-upload
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-speedtest $(1)/etc/init.d/pocket-ap-speedtest
+	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-portal-keepalive $(1)/etc/init.d/pocket-ap-portal-keepalive
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/pocket-ap.json $(1)/usr/share/rpcd/acl.d/pocket-ap.json
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
 	$(INSTALL_DATA) ./files/usr/share/rpcd/ucode/pocket-ap $(1)/usr/share/rpcd/ucode/pocket-ap
 	$(INSTALL_DIR) $(1)/usr/libexec
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-portal $(1)/usr/libexec/pocket-ap-portal
+	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-portal-autologin $(1)/usr/libexec/pocket-ap-portal-autologin
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-apsta $(1)/usr/libexec/pocket-ap-apsta
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-switch $(1)/usr/libexec/pocket-ap-switch
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-adguard $(1)/usr/libexec/pocket-ap-adguard

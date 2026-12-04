@@ -25,7 +25,7 @@
         "hostapd.*": [ "get_clients" ],
         "rc": [ "list" ],
         "log": [ "read" ],
-        "pocket-ap": [ "telemetry", "rf_stats", "channel_survey", "client_survey_status", "destinations", "diag", "agh_status", "wifi_profiles_get", "landing_get", "portal_status", "portal_probe", "switch_get", "apsta_status", "ttl_get", "tether_status" ]
+        "pocket-ap": [ "telemetry", "rf_stats", "channel_survey", "client_survey_status", "destinations", "diag", "agh_status", "wifi_profiles_get", "landing_get", "portal_status", "portal_probe", "portal_autologin_get", "switch_get", "apsta_status", "ttl_get", "tether_status" ]
       },
       "uci": [ "wireless", "network", "dhcp", "firewall", "system" ]
     },
@@ -35,7 +35,7 @@
         "luci": [ "setInitAction", "setPassword" ],
         "system": [ "reboot" ],
         "session": [ "destroy" ],
-        "pocket-ap": [ "agh_toggle", "agh_rules_set", "agh_refresh", "agh_setup", "wifi_profiles_save", "landing_set", "portal_start", "portal_stop", "switch_set", "apsta_sync", "destinations_reset", "dns_log_set", "client_survey_start", "client_survey_stop", "client_survey_clear", "ttl_set", "tether_control" ]
+        "pocket-ap": [ "agh_toggle", "agh_rules_set", "agh_refresh", "agh_setup", "wifi_profiles_save", "landing_set", "portal_start", "portal_stop", "portal_autologin_set", "portal_autologin_run", "portal_autologin_clear_trip", "switch_set", "apsta_sync", "destinations_reset", "dns_log_set", "client_survey_start", "client_survey_stop", "client_survey_clear", "ttl_set", "tether_control" ]
       },
       "uci": [ "wireless", "network", "dhcp", "firewall", "system" ]
     }

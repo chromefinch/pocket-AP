@@ -1,9 +1,21 @@
 #!/bin/sh
 # Pocket-AP hotplug hook: when wwan comes up, probe for a captive portal in the background
-# so the web UI automatically flags a hotel/guest login requirement.
+# and automatically run Hotel/Airport Auto-Login Helper if enabled in /etc/pocket-ap/portal-autologin.json.
 [ "$ACTION" = "ifup" ] || exit 0
 [ "$INTERFACE" = "wwan" ] || exit 0
 [ -x /usr/libexec/pocket-ap-portal ] || exit 0
 
-( sleep 3; /usr/libexec/pocket-ap-portal probe >/dev/null 2>&1 ) &
+(
+	sleep 3
+	/usr/libexec/pocket-ap-portal probe >/dev/null 2>&1 || true
+
+	CFG="/etc/pocket-ap/portal-autologin.json"
+	if [ -r "$CFG" ] && [ -x /usr/libexec/pocket-ap-portal-autologin ]; then
+		AUTO_EN="$(jsonfilter -i "$CFG" -e '@.enabled' 2>/dev/null || echo 'false')"
+		ONLINE="$(grep '^PROBE_ONLINE=' /tmp/pocket-ap-portal.probe 2>/dev/null | head -n 1 | cut -d= -f2)"
+		if [ "$AUTO_EN" = "true" ] && [ "$ONLINE" != "true" ]; then
+			/usr/libexec/pocket-ap-portal-autologin run >/dev/null 2>&1 || true
+		fi
+	fi
+) &
 exit 0

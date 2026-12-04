@@ -4,7 +4,8 @@ import { esc, icon, fmtUptime, renderSignalBars } from '../utils/dom.js';
 import {
   scanWifiNetworks, joinWifiRepeater, disconnectWifiRepeater, runDiagnostic,
   saveWifiProfiles, setDnsRebindProtection, cloneMacAddress, normalizeUnicastMac,
-  normalizeTtl, setTtlConfig, startPortalMode, stopPortalMode, probePortalMode, syncApSta
+  normalizeTtl, setTtlConfig, startPortalMode, stopPortalMode, probePortalMode,
+  savePortalAutoLoginConfig, runPortalAutoLogin, clearPortalAutoLoginTrip, syncApSta
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -12,6 +13,8 @@ let scanResults = [];
 let scanning = false;
 let scanError = '';
 let portalResult = null;
+let autoLoginBusy = false;
+let autoLoginLatest = null;
 let activeTab = 'nearby'; // 'nearby' | 'saved' | 'portal'
 // Preserve unsaved Generated/Custom MAC, TTL & passphrase drafts across re-renders
 const draftMacs = new Map();
@@ -80,6 +83,9 @@ export const wifiClientView = {
 
     const sta = snap.sta;
     const portal = snap.portal || { active: false };
+    const portalAuto = snap.portalAutoLogin || { config: {}, last: null, curl_installed: false, helper_installed: false };
+    const alCfg = portalAuto.config || {};
+    const alLast = autoLoginLatest || portalAuto.last || null;
     const savedProfiles = snap.travel?.wifiProfiles ?? [];
     const ownSsids = new Set(snap.radios.map((r) => r.ssid).filter(Boolean));
     const rebindOn = snap.travel?.rebindProtection !== false;
@@ -339,6 +345,125 @@ export const wifiClientView = {
                 ` : `
                   <button type="button" class="btn btn-primary" id="btn-portal-start-tab">Start Captive Portal Login Mode</button>
                 `}
+              </div>
+            </div>
+
+            <!-- Hotel & Airport Captive Portal Auto-Login Helpers -->
+            <div class="metric-card" style="margin-bottom:16px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+                <h4 style="margin:0;">Hotel &amp; Airport Captive Portal Auto-Login Helpers</h4>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                  <span class="pill ${alCfg.enabled ? 'good' : ''}">Auto-Login ${alCfg.enabled ? 'ON' : 'OFF'}</span>
+                  <span class="pill ${alCfg.keepalive_enabled ? 'info' : ''}">Keep-Alive ${alCfg.keepalive_enabled ? `${esc(alCfg.keepalive_interval_min || 15)}m` : 'OFF'}</span>
+                  <span class="pill ${portalAuto.curl_installed ? 'good' : 'warn'}">${portalAuto.curl_installed ? 'curl Ready' : 'curl Missing'}</span>
+                </div>
+              </div>
+              <p class="hint" style="margin-bottom:12px;">
+                Detects hotel &amp; airport splash portals via multi-endpoint probing + RFC 8910 (DHCP Option 114), fingerprints the vendor (Cisco/Meraki, Aruba, Ruckus, UniFi, Nomadix, Boingo, Marriott/Hilton/IHG, etc.), and automatically submits click-through Terms &amp; Conditions or Room + Last Name / Email / Access Code forms. Portals with CAPTCHAs or payment screens are skipped safely for manual browser login.
+              </p>
+
+              <form id="portal-autologin-form">
+                <div style="display:flex; flex-direction:column; gap:10px; margin-bottom:14px;">
+                  <label class="switch">
+                    <input type="checkbox" name="enabled" ${alCfg.enabled ? 'checked' : ''}>
+                    <span class="switch-track"></span>
+                    <span><strong>Auto-Login on Wi-Fi Connect</strong> — automatically attempt portal sign-in when <code>wwan</code> connects</span>
+                  </label>
+                  <label class="switch">
+                    <input type="checkbox" name="auto_open_portal_mode" ${alCfg.auto_open_portal_mode !== false ? 'checked' : ''}>
+                    <span class="switch-track"></span>
+                    <span><strong>Auto-Relax &amp; Auto-Restore Safeguards</strong> — temporarily pin hotel DNS during login, then restore AdGuard / Kill-Switch immediately once online</span>
+                  </label>
+                  <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+                    <label class="switch">
+                      <input type="checkbox" name="keepalive_enabled" ${alCfg.keepalive_enabled ? 'checked' : ''}>
+                      <span class="switch-track"></span>
+                      <span><strong>Session Keep-Alive Watcher</strong> — re-check &amp; re-authenticate expired 24h hotel sessions every</span>
+                    </label>
+                    <select name="keepalive_interval_min" style="width:auto; min-width:96px; font-size:0.84rem;">
+                      ${[5, 10, 15, 30, 60].map((m) => `<option value="${m}" ${Number(alCfg.keepalive_interval_min || 15) === m ? 'selected' : ''}>${m} min</option>`).join('')}
+                    </select>
+                  </div>
+                </div>
+
+                <h5 style="margin:0 0 8px 0; font-size:0.86rem; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.04em;">Trip Auto-Fill Credentials (Stored Locally on Router, chmod 600)</h5>
+                <div class="form-grid" style="margin-bottom:10px;">
+                  <div class="field">
+                    <label>Guest Last Name / Surname</label>
+                    <input type="text" name="last_name" value="${esc(alCfg.last_name || '')}" placeholder="e.g. Smith" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label>Hotel Room / Suite Number</label>
+                    <input type="text" name="room_number" value="${esc(alCfg.room_number || '')}" placeholder="e.g. 412" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label>Email Address (Airports / Cafes)</label>
+                    <input type="email" name="email" value="${esc(alCfg.email || '')}" placeholder="traveler@example.com" autocomplete="off">
+                  </div>
+                  <div class="field">
+                    <label>Access / Voucher / Promo Code</label>
+                    <input type="text" name="access_code" value="${esc(alCfg.access_code || '')}" placeholder="Optional hotel/flight pass code" autocomplete="off">
+                  </div>
+                </div>
+
+                <details style="margin-bottom:12px; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius-sm); padding:8px 12px;">
+                  <summary style="cursor:pointer; font-size:0.82rem; font-weight:600; color:var(--text-muted); user-select:none;">
+                    Advanced: Custom Repeat-Stay Portal POST Override (Optional)
+                  </summary>
+                  <div class="form-grid" style="margin-top:8px;">
+                    <div class="field">
+                      <label>Custom POST URL</label>
+                      <input type="url" name="custom_post_url" class="mono" style="font-size:0.8rem;" value="${esc(alCfg.custom_post_url || '')}" placeholder="https://portal.hotel.local/login">
+                    </div>
+                    <div class="field">
+                      <label>Custom Form Body (URL-encoded)</label>
+                      <input type="text" name="custom_post_body" class="mono" style="font-size:0.8rem;" value="${esc(alCfg.custom_post_body || '')}" placeholder="buttonClicked=4&amp;err_flag=0">
+                    </div>
+                  </div>
+                </details>
+
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; justify-content:space-between;">
+                  <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="submit" class="btn btn-sm btn-primary">Save Auto-Login Settings</button>
+                    <button type="button" class="btn btn-sm" id="btn-autologin-run" ${autoLoginBusy ? 'disabled' : ''}>
+                      ${autoLoginBusy ? '<span class="spinner spinner-sm"></span> Running…' : 'Run Auto-Login Now'}
+                    </button>
+                    <button type="button" class="btn btn-sm" id="btn-autologin-dry" ${autoLoginBusy ? 'disabled' : ''}>Inspect / Dry-Run</button>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-danger" id="btn-autologin-clear">Clear Trip Info</button>
+                </div>
+              </form>
+
+              ${alLast ? `
+                <div style="margin-top:14px; padding:10px 12px; background:var(--surface-2); border:1px solid var(--border); border-radius:var(--radius-sm);">
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                      <strong style="font-size:0.84rem;">Last Auto-Login Activity</strong>
+                      <span class="pill ${alLast.ok ? 'good' : alLast.result === 'manual_required' ? 'warn' : 'crit'}">${esc(alLast.result || (alLast.ok ? 'ok' : 'failed'))}</span>
+                      ${alLast.vendor ? `<span class="pill info">${esc(alLast.vendor)}</span>` : ''}
+                      ${alLast.ssid ? `<span class="pill">${esc(alLast.ssid)}</span>` : ''}
+                      ${alLast.dry_run ? `<span class="pill">Dry-Run</span>` : ''}
+                    </div>
+                    ${alLast.portal_url && /^https?:\/\//i.test(alLast.portal_url) ? `
+                      <a class="btn btn-sm" href="${esc(alLast.portal_url)}" target="_blank" rel="noopener noreferrer">${icon('external', 'icon-sm')} Open Detected Portal</a>
+                    ` : ''}
+                  </div>
+                  <div style="font-size:0.84rem; margin-bottom:${Array.isArray(alLast.trace) && alLast.trace.length ? '6px' : '0'};">${esc(alLast.summary || '')}</div>
+                  ${Array.isArray(alLast.trace) && alLast.trace.length ? `
+                    <details>
+                      <summary class="hint" style="cursor:pointer; user-select:none;">View step trace (${alLast.trace.length} steps)</summary>
+                      <pre class="mono" style="margin:6px 0 0 0; font-size:0.75rem; white-space:pre-wrap; word-break:break-all; color:var(--text-muted);">${esc(alLast.trace.join('\n'))}</pre>
+                    </details>
+                  ` : ''}
+                </div>
+              ` : ''}
+
+              <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border); display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <span class="hint" style="font-weight:600;">Manual Portal Triggers:</span>
+                <a class="btn btn-sm" href="http://neverssl.com/" target="_blank" rel="noopener noreferrer">${icon('external', 'icon-sm')} neverssl.com</a>
+                <a class="btn btn-sm" href="http://captive.apple.com/hotspot-detect.html" target="_blank" rel="noopener noreferrer">${icon('external', 'icon-sm')} captive.apple.com</a>
+                <a class="btn btn-sm" href="http://detectportal.firefox.com/success.txt" target="_blank" rel="noopener noreferrer">${icon('external', 'icon-sm')} detectportal.firefox.com</a>
+                ${sta.gateway ? `<a class="btn btn-sm" href="http://${esc(sta.gateway)}/" target="_blank" rel="noopener noreferrer">${icon('external', 'icon-sm')} Gateway (${esc(sta.gateway)})</a>` : ''}
               </div>
             </div>
 
@@ -769,6 +894,59 @@ export const wifiClientView = {
       } catch (err) {
         pushToast(err.message, 'crit');
         e.currentTarget.checked = !en;
+      }
+    });
+
+    // Hotel & Airport Captive Portal Auto-Login form & action buttons
+    const autoForm = container.querySelector('#portal-autologin-form');
+    autoForm?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.currentTarget;
+      try {
+        await savePortalAutoLoginConfig({
+          enabled: f.enabled.checked,
+          auto_open_portal_mode: f.auto_open_portal_mode.checked,
+          keepalive_enabled: f.keepalive_enabled.checked,
+          keepalive_interval_min: Number(f.keepalive_interval_min.value || 15),
+          last_name: f.last_name.value,
+          room_number: f.room_number.value,
+          email: f.email.value,
+          access_code: f.access_code.value,
+          custom_post_url: f.custom_post_url?.value || '',
+          custom_post_body: f.custom_post_body?.value || ''
+        });
+        pushToast('Hotel & Airport Auto-Login settings saved on router.', 'good');
+        refresh();
+      } catch (err) {
+        pushToast(err.message || 'Failed to save Auto-Login settings.', 'crit');
+      }
+    });
+
+    const triggerAutoLogin = async (dryRun) => {
+      autoLoginBusy = true;
+      this.render(container, state, { refresh });
+      try {
+        const res = await runPortalAutoLogin(dryRun);
+        autoLoginLatest = res;
+        const lvl = res?.ok ? 'good' : res?.result === 'manual_required' ? 'warn' : 'crit';
+        pushToast(res?.summary || (dryRun ? 'Dry-run finished.' : 'Auto-login finished.'), lvl, 7000);
+        refresh();
+      } catch (err) {
+        pushToast(`Auto-login failed: ${err.message}`, 'crit');
+      } finally {
+        autoLoginBusy = false;
+        this.render(container, state, { refresh });
+      }
+    };
+    container.querySelector('#btn-autologin-run')?.addEventListener('click', () => triggerAutoLogin(false));
+    container.querySelector('#btn-autologin-dry')?.addEventListener('click', () => triggerAutoLogin(true));
+    container.querySelector('#btn-autologin-clear')?.addEventListener('click', async () => {
+      try {
+        await clearPortalAutoLoginTrip();
+        pushToast('Cleared hotel/airport trip credentials from router.', 'info');
+        refresh();
+      } catch (err) {
+        pushToast(err.message || 'Failed to clear trip credentials.', 'crit');
       }
     });
 

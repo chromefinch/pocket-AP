@@ -1,0 +1,33 @@
+#!/bin/sh /etc/rc.common
+# Pocket-AP Captive Portal Session Keep-Alive Watcher
+# Periodically checks if a hotel/airport 24h session has expired on wwan and
+# automatically re-authenticates (or flags the UI banner) when keepalive is enabled.
+
+START=98
+STOP=10
+USE_PROCD=1
+
+CFG_FILE="/etc/pocket-ap/portal-autologin.json"
+
+start_service() {
+	[ -r "$CFG_FILE" ] || return 0
+	ENABLED="$(jsonfilter -i "$CFG_FILE" -e '@.keepalive_enabled' 2>/dev/null || echo 'false')"
+	[ "$ENABLED" = "true" ] || return 0
+
+	procd_open_instance
+	procd_set_param command /bin/sh -c '
+		CFG="/etc/pocket-ap/portal-autologin.json"
+		while true; do
+			EN="$(jsonfilter -i "$CFG" -e "@.keepalive_enabled" 2>/dev/null || echo false)"
+			[ "$EN" = "true" ] || exit 0
+			IV="$(jsonfilter -i "$CFG" -e "@.keepalive_interval_min" 2>/dev/null || echo 15)"
+			case "$IV" in ""|*[!0-9]*) IV=15 ;; esac
+			[ "$IV" -lt 5 ] && IV=5
+			[ "$IV" -gt 60 ] && IV=60
+			sleep "$((IV * 60))"
+			[ -x /usr/libexec/pocket-ap-portal-autologin ] && /usr/libexec/pocket-ap-portal-autologin keepalive-tick >/dev/null 2>&1 || true
+		done
+	'
+	procd_set_param respawn 3600 10 5
+	procd_close_instance
+}

@@ -735,6 +735,24 @@ export async function fetchSnapshot() {
     },
     landing: telemetry?.landing ?? { mode: 'luci', luci_url: '/cgi-bin/luci/', pocket_ap_url: '/pocket-ap/' },
     portal: telemetry?.portal ?? { active: false, wwan_up: repeaterUp, online: false, portal_detected: false },
+    portalAutoLogin: telemetry?.portal_autologin ?? {
+      ok: false,
+      curl_installed: false,
+      helper_installed: false,
+      config: {
+        enabled: false,
+        auto_open_portal_mode: true,
+        keepalive_enabled: false,
+        keepalive_interval_min: 15,
+        last_name: '',
+        room_number: '',
+        email: '',
+        access_code: '',
+        custom_post_url: '',
+        custom_post_body: ''
+      },
+      last: null
+    },
     hwSwitch: telemetry?.hw_switch ?? { supported: false, position: 'unknown', action: 'none', wg_iface: 'wg0', vpn_killswitch: false, invert: false, last: { at: 0, state: '', action: '', result: '' } },
     ttl: telemetry?.ttl ?? { wwan_ttl: 0, tether_ttl: 0, active: false },
     tether: {
@@ -1788,6 +1806,29 @@ export function stopPortalMode() {
 
 export function probePortalMode() {
   return ubusCall('pocket-ap', 'portal_probe', {});
+}
+
+export function savePortalAutoLoginConfig(cfg = {}) {
+  return ubusCall('pocket-ap', 'portal_autologin_set', {
+    enabled: !!cfg.enabled,
+    auto_open_portal_mode: cfg.auto_open_portal_mode !== false,
+    keepalive_enabled: !!cfg.keepalive_enabled,
+    keepalive_interval_min: Math.max(5, Math.min(60, Number(cfg.keepalive_interval_min || 15))),
+    last_name: String(cfg.last_name || '').trim(),
+    room_number: String(cfg.room_number || '').trim(),
+    email: String(cfg.email || '').trim(),
+    access_code: String(cfg.access_code || '').trim(),
+    custom_post_url: String(cfg.custom_post_url || '').trim(),
+    custom_post_body: String(cfg.custom_post_body || '').trim()
+  });
+}
+
+export function runPortalAutoLogin(dryRun = false) {
+  return ubusCall('pocket-ap', 'portal_autologin_run', { dry_run: !!dryRun });
+}
+
+export function clearPortalAutoLoginTrip() {
+  return ubusCall('pocket-ap', 'portal_autologin_clear_trip', {});
 }
 
 export function saveSwitchConfig(cfg) {

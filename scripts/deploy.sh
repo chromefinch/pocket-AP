@@ -62,6 +62,7 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/share/rpcd/acl.d/pocket-ap.json \
   usr/share/rpcd/ucode/pocket-ap \
   usr/libexec/pocket-ap-portal \
+  usr/libexec/pocket-ap-portal-autologin \
   usr/libexec/pocket-ap-apsta \
   usr/libexec/pocket-ap-switch \
   usr/libexec/pocket-ap-adguard \
@@ -70,6 +71,7 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   usr/libexec/pocket-ap-tether \
   www/cgi-bin/ost-upload \
   etc/init.d/pocket-ap-speedtest \
+  etc/init.d/pocket-ap-portal-keepalive \
   etc/rc.button/BTN_0 \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
@@ -77,11 +79,20 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   etc/hotplug.d/net/95-pocket-ap-tether \
   | rssh 'tar -C / -xf -'
 
-# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + USB tethering + OpenSpeedTest, and reload rpcd
+# 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + curl + USB tethering + OpenSpeedTest, and reload rpcd
 rssh '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
+
+  if [ ! -x /usr/bin/curl ]; then
+    echo "==> Installing curl (for Hotel/Airport Captive Portal Auto-Login)..."
+    if [ -x /usr/bin/apk ]; then
+      apk add curl >/dev/null 2>&1 || (apk update && apk add curl) || echo "WARN: apk add curl failed (offline?)"
+    elif [ -x /bin/opkg ]; then
+      opkg update && opkg install curl || echo "WARN: opkg install curl failed (offline?)"
+    fi
+  fi
 
   if [ ! -f /usr/lib/ucode/socket.so ]; then
     echo "==> Installing ucode-mod-socket..."

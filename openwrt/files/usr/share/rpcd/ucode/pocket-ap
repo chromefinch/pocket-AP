@@ -19,6 +19,10 @@ const AGH_DNS_ADDR = '127.0.0.1#5353';
 const WIFI_PROFILES_FILE = '/etc/pocket-ap/wifi-profiles.json';
 const TTL_CFG_FILE = '/etc/pocket-ap/ttl.json';
 const TTL_NFT_FILE = '/etc/nftables.d/95-pocket-ap-ttl.nft';
+const PORTAL_AUTOLOGIN_CFG_FILE = '/etc/pocket-ap/portal-autologin.json';
+const PORTAL_AUTOLOGIN_LAST_FILE = '/tmp/pocket-ap-portal-autologin.last.json';
+const PORTAL_AUTOLOGIN_HELPER = '/usr/libexec/pocket-ap-portal-autologin';
+const PORTAL_KEEPALIVE_INIT = '/etc/init.d/pocket-ap-portal-keepalive';
 const SWITCH_CFG_FILE = '/etc/pocket-ap/switch.json';
 const SWITCH_LAST_FILE = '/tmp/pocket-ap-switch.last';
 const WWW_INDEX = '/www/index.html';
@@ -2219,11 +2223,142 @@ function clearClientSurvey() {
 	return readClientSurveyStatus();
 }
 
+function defaultPortalAutoLoginConfig() {
+	return {
+		enabled: false,
+		auto_open_portal_mode: true,
+		keepalive_enabled: false,
+		keepalive_interval_min: 15,
+		last_name: '',
+		room_number: '',
+		email: '',
+		access_code: '',
+		custom_post_url: '',
+		custom_post_body: ''
+	};
+}
+
+function readPortalAutoLoginConfig() {
+	let cfg = defaultPortalAutoLoginConfig();
+	let raw = readfile(PORTAL_AUTOLOGIN_CFG_FILE);
+	if (!raw) return cfg;
+	try {
+		let parsed = json(raw);
+		if (type(parsed) == 'object') {
+			cfg.enabled = !!parsed.enabled;
+			cfg.auto_open_portal_mode = parsed.auto_open_portal_mode !== false;
+			cfg.keepalive_enabled = !!parsed.keepalive_enabled;
+			let iv = +parsed.keepalive_interval_min || 15;
+			if (iv < 5) iv = 5;
+			if (iv > 60) iv = 60;
+			cfg.keepalive_interval_min = iv;
+			cfg.last_name = substr(trim(`${parsed.last_name ?? ''}`), 0, 80);
+			cfg.room_number = substr(trim(`${parsed.room_number ?? ''}`), 0, 32);
+			cfg.email = substr(trim(`${parsed.email ?? ''}`), 0, 120);
+			cfg.access_code = substr(trim(`${parsed.access_code ?? ''}`), 0, 80);
+			cfg.custom_post_url = substr(trim(`${parsed.custom_post_url ?? ''}`), 0, 512);
+			cfg.custom_post_body = substr(trim(`${parsed.custom_post_body ?? ''}`), 0, 1024);
+		}
+	} catch (e) {}
+	return cfg;
+}
+
+function readPortalAutoLoginStatus() {
+	let cfg = readPortalAutoLoginConfig();
+	let last = null;
+	let rawLast = readfile(PORTAL_AUTOLOGIN_LAST_FILE);
+	if (rawLast) {
+		try {
+			let p = json(rawLast);
+			if (type(p) == 'object') last = p;
+		} catch (e) {}
+	}
+	return {
+		ok: true,
+		curl_installed: !!access('/usr/bin/curl', 'x'),
+		helper_installed: !!access(PORTAL_AUTOLOGIN_HELPER, 'x'),
+		config: cfg,
+		last
+	};
+}
+
+function syncPortalKeepaliveService(enabled) {
+	if (!access(PORTAL_KEEPALIVE_INIT, 'x')) return;
+	if (enabled) {
+		system(`${PORTAL_KEEPALIVE_INIT} enable >/dev/null 2>&1 || true`);
+		system(`${PORTAL_KEEPALIVE_INIT} restart >/dev/null 2>&1 || true`);
+	} else {
+		system(`${PORTAL_KEEPALIVE_INIT} stop >/dev/null 2>&1 || true`);
+		system(`${PORTAL_KEEPALIVE_INIT} disable >/dev/null 2>&1 || true`);
+	}
+}
+
+function savePortalAutoLoginConfig(args) {
+	let cfg = readPortalAutoLoginConfig();
+	if (type(args) == 'object') {
+		if (args.enabled != null) cfg.enabled = !!args.enabled;
+		if (args.auto_open_portal_mode != null) cfg.auto_open_portal_mode = !!args.auto_open_portal_mode;
+		if (args.keepalive_enabled != null) cfg.keepalive_enabled = !!args.keepalive_enabled;
+		if (args.keepalive_interval_min != null) {
+			let iv = +args.keepalive_interval_min || 15;
+			if (iv < 5) iv = 5;
+			if (iv > 60) iv = 60;
+			cfg.keepalive_interval_min = iv;
+		}
+		if (args.last_name != null) cfg.last_name = substr(trim(`${args.last_name ?? ''}`), 0, 80);
+		if (args.room_number != null) cfg.room_number = substr(trim(`${args.room_number ?? ''}`), 0, 32);
+		if (args.email != null) cfg.email = substr(trim(`${args.email ?? ''}`), 0, 120);
+		if (args.access_code != null) cfg.access_code = substr(trim(`${args.access_code ?? ''}`), 0, 80);
+		if (args.custom_post_url != null) {
+			let u = substr(trim(`${args.custom_post_url ?? ''}`), 0, 512);
+			cfg.custom_post_url = (u == '' || match(u, /^https?:\/\/[^ \t\r\n"'<>]+$/i)) ? u : '';
+		}
+		if (args.custom_post_body != null) {
+			cfg.custom_post_body = substr(trim(`${args.custom_post_body ?? ''}`), 0, 1024);
+		}
+	}
+
+	if (!access(PERSIST_DIR)) mkdir(PERSIST_DIR, 0755);
+	writefile(PORTAL_AUTOLOGIN_CFG_FILE, sprintf('%J\n', cfg));
+	chmod(PORTAL_AUTOLOGIN_CFG_FILE, 0600);
+	syncPortalKeepaliveService(cfg.keepalive_enabled);
+	return readPortalAutoLoginStatus();
+}
+
+function clearPortalAutoLoginTrip() {
+	return savePortalAutoLoginConfig({
+		last_name: '',
+		room_number: '',
+		email: '',
+		access_code: '',
+		custom_post_url: '',
+		custom_post_body: ''
+	});
+}
+
+function runPortalAutoLogin(dryRun) {
+	if (!access(PORTAL_AUTOLOGIN_HELPER, 'x')) {
+		return { ok: false, result: 'error', summary: 'Portal auto-login helper is not installed.' };
+	}
+	let cmd = `${PORTAL_AUTOLOGIN_HELPER} ${dryRun ? 'dry-run' : 'run'} 2>/dev/null`;
+	let fd = popen(cmd);
+	let out = fd ? trim(fd.read('all') ?? '') : '';
+	if (fd) fd.close();
+	if (out) {
+		try {
+			let parsed = json(out);
+			if (type(parsed) == 'object') return parsed;
+		} catch (e) {}
+	}
+	let st = readPortalAutoLoginStatus();
+	return st.last ?? { ok: false, result: 'error', summary: 'Portal auto-login returned no output.' };
+}
+
 const methods = {
 	telemetry: {
 		call: function() {
 			return {
-				version: '0.2.7',
+				version: '0.2.8',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -2231,6 +2366,7 @@ const methods = {
 				tailscale: readTailscaleStatus(),
 				landing: getLandingMode(),
 				portal: callPortalHelper('status'),
+				portal_autologin: readPortalAutoLoginStatus(),
 				hw_switch: readSwitchState(),
 				apsta: readApStaState(),
 				ttl: readTtlConfig(),
@@ -2350,6 +2486,43 @@ const methods = {
 	portal_stop: {
 		call: function() {
 			return callPortalHelper('stop') ?? { active: false };
+		}
+	},
+
+	portal_autologin_get: {
+		call: function() {
+			return readPortalAutoLoginStatus();
+		}
+	},
+
+	portal_autologin_set: {
+		args: {
+			enabled: false,
+			auto_open_portal_mode: true,
+			keepalive_enabled: false,
+			keepalive_interval_min: 15,
+			last_name: '',
+			room_number: '',
+			email: '',
+			access_code: '',
+			custom_post_url: '',
+			custom_post_body: ''
+		},
+		call: function(request) {
+			return savePortalAutoLoginConfig(request.args ?? {});
+		}
+	},
+
+	portal_autologin_run: {
+		args: { dry_run: false },
+		call: function(request) {
+			return runPortalAutoLogin(!!request.args?.dry_run);
+		}
+	},
+
+	portal_autologin_clear_trip: {
+		call: function() {
+			return clearPortalAutoLoginTrip();
 		}
 	},
 

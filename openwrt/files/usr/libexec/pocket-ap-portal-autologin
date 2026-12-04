@@ -1,0 +1,844 @@
+#!/usr/bin/ucode
+// Pocket-AP Hotel & Airport Captive Portal Auto-Login Helper
+// Multi-endpoint + RFC 8910 portal detection, vendor fingerprinting, safe non-CAPTCHA
+// form/click-through auto-submission, and automatic Captive Portal Login Mode lifecycle.
+
+'use strict';
+
+import { readfile, writefile, access, mkdir, unlink, popen, chmod } from 'fs';
+import { connect as ubusConnect } from 'ubus';
+
+const CFG_DIR = '/etc/pocket-ap';
+const CFG_FILE = '/etc/pocket-ap/portal-autologin.json';
+const LAST_FILE = '/tmp/pocket-ap-portal-autologin.last.json';
+const LOCK_FILE = '/tmp/pocket-ap-portal-autologin.lock';
+const COOKIE_FILE = '/tmp/pocket-ap-portal-cookies.txt';
+const HDR_FILE = '/tmp/pocket-ap-portal-hdr.txt';
+const BODY_FILE = '/tmp/pocket-ap-portal-body.txt';
+const PORTAL_HELPER = '/usr/libexec/pocket-ap-portal';
+
+const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15';
+
+const PROBE_ENDPOINTS = [
+	{
+		name: 'firefox',
+		url: 'http://detectportal.firefox.com/success.txt',
+		check: function(code, body) {
+			return code == 200 && trim(body) == 'success';
+		}
+	},
+	{
+		name: 'google',
+		url: 'http://connectivitycheck.gstatic.com/generate_204',
+		check: function(code, body) {
+			return code == 204 && length(trim(body)) == 0;
+		}
+	},
+	{
+		name: 'apple',
+		url: 'http://captive.apple.com/hotspot-detect.html',
+		check: function(code, body) {
+			return code == 200 && index(body, 'Success') >= 0 && length(body) < 256;
+		}
+	}
+];
+
+function shellquote(s) {
+	return "'" + replace(`${s ?? ''}`, /'/g, "'\\''") + "'";
+}
+
+function nowSec() {
+	return time();
+}
+
+function urlEncode(s) {
+	let str = `${s ?? ''}`;
+	let out = '';
+	for (let i = 0; i < length(str); i++) {
+		let c = ord(str, i);
+		let isSafe =
+			(c >= 65 && c <= 90) ||
+			(c >= 97 && c <= 122) ||
+			(c >= 48 && c <= 57) ||
+			c == 45 || c == 95 || c == 46 || c == 126;
+		if (isSafe) out += chr(c);
+		else if (c == 32) out += '+';
+		else out += sprintf('%%%02X', c);
+	}
+	return out;
+}
+
+function htmlUnescape(s) {
+	let out = `${s ?? ''}`;
+	out = replace(out, /&amp;/g, '&');
+	out = replace(out, /&quot;/g, '"');
+	out = replace(out, /&#39;/g, "'");
+	out = replace(out, /&apos;/g, "'");
+	out = replace(out, /&lt;/g, '<');
+	out = replace(out, /&gt;/g, '>');
+	return out;
+}
+
+function defaultConfig() {
+	return {
+		enabled: false,
+		auto_open_portal_mode: true,
+		keepalive_enabled: false,
+		keepalive_interval_min: 15,
+		last_name: '',
+		room_number: '',
+		email: '',
+		access_code: '',
+		custom_post_url: '',
+		custom_post_body: ''
+	};
+}
+
+function readConfig() {
+	let cfg = defaultConfig();
+	let raw = readfile(CFG_FILE);
+	if (!raw) return cfg;
+	try {
+		let parsed = json(raw);
+		if (type(parsed) == 'object') {
+			cfg.enabled = !!parsed.enabled;
+			cfg.auto_open_portal_mode = parsed.auto_open_portal_mode !== false;
+			cfg.keepalive_enabled = !!parsed.keepalive_enabled;
+			let iv = +parsed.keepalive_interval_min || 15;
+			if (iv < 5) iv = 5;
+			if (iv > 60) iv = 60;
+			cfg.keepalive_interval_min = iv;
+			cfg.last_name = substr(trim(`${parsed.last_name ?? ''}`), 0, 80);
+			cfg.room_number = substr(trim(`${parsed.room_number ?? ''}`), 0, 32);
+			cfg.email = substr(trim(`${parsed.email ?? ''}`), 0, 120);
+			cfg.access_code = substr(trim(`${parsed.access_code ?? ''}`), 0, 80);
+			cfg.custom_post_url = substr(trim(`${parsed.custom_post_url ?? ''}`), 0, 512);
+			cfg.custom_post_body = substr(trim(`${parsed.custom_post_body ?? ''}`), 0, 1024);
+		}
+	} catch (e) {}
+	return cfg;
+}
+
+function readLast() {
+	let raw = readfile(LAST_FILE);
+	if (!raw) return null;
+	try {
+		let parsed = json(raw);
+		return type(parsed) == 'object' ? parsed : null;
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeLast(obj) {
+	try {
+		writefile(LAST_FILE, sprintf('%J\n', obj));
+	} catch (e) {}
+}
+
+function sanitizeHttpUrl(u) {
+	let s = trim(`${u ?? ''}`);
+	if (!match(s, /^https?:\/\/[^ \t\r\n"'<>]+$/i)) return '';
+	return s;
+}
+
+function resolveUrl(baseUrl, rel) {
+	let r = trim(htmlUnescape(rel));
+	if (!r || r == '#') return baseUrl;
+	if (match(r, /^https?:\/\//i)) return r;
+	let bm = match(baseUrl, /^(https?):\/\/([^\/?#]+)([^?#]*)/i);
+	if (!bm) return '';
+	let scheme = bm[1];
+	let host = bm[2];
+	let path = bm[3] || '/';
+	if (substr(r, 0, 2) == '//') return `${scheme}:${r}`;
+	if (substr(r, 0, 1) == '/') return `${scheme}://${host}${r}`;
+	if (substr(r, 0, 1) == '?') return `${scheme}://${host}${path}${r}`;
+	let dir = replace(path, /\/[^\/]*$/, '/');
+	if (!dir) dir = '/';
+	return `${scheme}://${host}${dir}${r}`;
+}
+
+function getWwanInfo() {
+	let info = { up: false, ssid: '', captive_portal_uri: '', device: '', gw: '' };
+	try {
+		let ctx = ubusConnect();
+		if (ctx) {
+			let st = ctx.call('network.interface.wwan', 'status', {});
+			if (type(st) == 'object') {
+				info.up = !!st.up;
+				info.device = st.l3_device || st.device || '';
+				if (type(st.route) == 'array') {
+					for (let rt in st.route) {
+						if (rt && rt.target == '0.0.0.0' && rt.nexthop) {
+							info.gw = rt.nexthop;
+							break;
+						}
+					}
+				}
+				if (type(st.data) == 'object') {
+					let uri = st.data.captive_portal_uri || st.data['captive-portal'] || st.data.dhcp_captive_portal || '';
+					info.captive_portal_uri = sanitizeHttpUrl(uri);
+				}
+			}
+			let wst = ctx.call('network.wireless', 'status', {});
+			if (type(wst) == 'object') {
+				for (let rname in keys(wst)) {
+					let r = wst[rname];
+					if (type(r?.interfaces) != 'array') continue;
+					for (let iface in r.interfaces) {
+						if (iface?.config?.mode == 'sta' && iface?.config?.ssid) {
+							info.ssid = iface.config.ssid;
+						}
+					}
+				}
+			}
+			ctx.disconnect();
+		}
+	} catch (e) {}
+	return info;
+}
+
+function isKeepaliveRunning() {
+	try {
+		let ctx = ubusConnect();
+		if (!ctx) return false;
+		let st = ctx.call('service', 'list', { name: 'pocket-ap-portal-keepalive' });
+		ctx.disconnect();
+		let insts = st?.['pocket-ap-portal-keepalive']?.instances;
+		if (type(insts) != 'object') return false;
+		for (let k in keys(insts)) {
+			if (insts[k]?.running) return true;
+		}
+	} catch (e) {}
+	return false;
+}
+
+function callPortalHelper(arg) {
+	if (!access(PORTAL_HELPER, 'x')) return null;
+	let fd = popen(`${PORTAL_HELPER} ${arg} 2>/dev/null`);
+	let out = fd ? trim(fd.read('all') ?? '') : '';
+	if (fd) fd.close();
+	if (!out) return null;
+	try { return json(out); } catch (e) { return null; }
+}
+
+function httpRequest(opts) {
+	let url = sanitizeHttpUrl(opts.url);
+	if (!url) return { ok: false, code: 0, headers: '', location: '', body: '', error: 'Invalid URL' };
+	if (!access('/usr/bin/curl', 'x')) {
+		return { ok: false, code: 0, headers: '', location: '', body: '', error: 'curl is not installed' };
+	}
+
+	unlink(HDR_FILE);
+	unlink(BODY_FILE);
+
+	let method = uc(opts.method || 'GET');
+	let args = [
+		'/usr/bin/curl', '-sS', '-4', '-k',
+		'--connect-timeout', '6',
+		'--max-time', '12',
+		'-A', BROWSER_UA,
+		'-b', COOKIE_FILE,
+		'-c', COOKIE_FILE,
+		'-D', HDR_FILE,
+		'-o', BODY_FILE,
+		'-w', '%{http_code}'
+	];
+
+	if (opts.follow) push(args, '-L', '--max-redirs', '5');
+	if (opts.referer) push(args, '-e', opts.referer);
+	if (method == 'POST') {
+		push(args, '-X', 'POST');
+		push(args, '-H', 'Content-Type: application/x-www-form-urlencoded');
+		push(args, '--data-raw', `${opts.body ?? ''}`);
+	}
+	push(args, url);
+
+	let cmdParts = [];
+	for (let a in args) push(cmdParts, shellquote(a));
+	let cmd = join(' ', cmdParts) + ' 2>/dev/null';
+
+	let fd = popen(cmd);
+	let codeStr = fd ? trim(fd.read('all') ?? '') : '0';
+	if (fd) fd.close();
+
+	let code = +codeStr || 0;
+	let hdrs = readfile(HDR_FILE) ?? '';
+	let body = readfile(BODY_FILE) ?? '';
+	if (length(body) > 131072) body = substr(body, 0, 131072);
+
+	let loc = '';
+	let hlines = split(hdrs, /\r?\n/);
+	for (let hl in hlines) {
+		let lm = match(hl, /^[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[ \t]*([^ \t\r\n]+)/);
+		if (lm) loc = resolveUrl(url, lm[1]);
+	}
+
+	return {
+		ok: code > 0,
+		code,
+		headers: hdrs,
+		location: loc,
+		body,
+		error: code > 0 ? null : 'No HTTP response'
+	};
+}
+
+function extractClientRedirect(pageUrl, html) {
+	if (!html) return '';
+	// 1. <meta http-equiv="refresh" content="0;url=...">
+	let mm = match(html, /<meta[^>]*http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'> \t\r\n]+)["']?/i);
+	if (!mm) mm = match(html, /<meta[^>]*content=["'][^"']*url=([^"'> \t\r\n]+)["']?[^>]*http-equiv=["']?refresh["']?/i);
+	if (mm && mm[1]) {
+		let u = resolveUrl(pageUrl, mm[1]);
+		if (u && u != pageUrl) return u;
+	}
+	// 2. Simple JS redirect: window.location = "...", location.href = "...", location.replace("...")
+	let jm = match(html, /location\.replace[ \t]*\([ \t]*["']([^"']+)["'][ \t]*\)/i);
+	if (!jm) jm = match(html, /(window\.)?location(\.href)?[ \t]*=[ \t]*["']([^"']+)["']/i);
+	if (jm) {
+		let target = jm[3] || jm[1] || '';
+		if (target && !match(target, /^javascript:/i)) {
+			let u = resolveUrl(pageUrl, target);
+			if (u && u != pageUrl) return u;
+		}
+	}
+	return '';
+}
+
+function detectVendor(url, html) {
+	let hay = lc(`${url}\n${substr(html ?? '', 0, 16384)}`);
+	if (index(hay, 'meraki') >= 0) return 'Cisco Meraki';
+	if (index(hay, 'cisco') >= 0 || index(hay, 'switch_url') >= 0 || index(hay, 'webauth') >= 0) return 'Cisco WLC';
+	if (index(hay, 'aruba') >= 0 || index(hay, 'clearpass') >= 0 || index(hay, 'securelogin.arubanetworks') >= 0) return 'Aruba / ClearPass';
+	if (index(hay, 'ruckus') >= 0 || index(hay, 'unleashed') >= 0) return 'Ruckus Wireless';
+	if (index(hay, 'unifi') >= 0 || index(hay, '/guest/s/') >= 0) return 'Ubiquiti UniFi';
+	if (index(hay, 'nomadix') >= 0) return 'Nomadix (Hotel)';
+	if (index(hay, 'boingo') >= 0) return 'Boingo (Airport/Hotel)';
+	if (index(hay, 'cloudi-fi') >= 0 || index(hay, 'cloudifi') >= 0) return 'Cloudi-Fi';
+	if (index(hay, 'marriott') >= 0 || index(hay, 'bonvoy') >= 0) return 'Marriott Hotel';
+	if (index(hay, 'hilton') >= 0 || index(hay, 'honors') >= 0) return 'Hilton Hotel';
+	if (index(hay, 'hyatt') >= 0) return 'Hyatt Hotel';
+	if (index(hay, 'ihg') >= 0 || index(hay, 'holidayinn') >= 0) return 'IHG Hotel';
+	if (index(hay, 'wayport') >= 0 || index(hay, 'attwifi') >= 0) return 'AT&T / Wayport';
+	if (index(hay, 'mikrotik') >= 0 || index(hay, 'hotspot') >= 0 && index(hay, 'chap-id') >= 0) return 'MikroTik Hotspot';
+	if (index(hay, 'coovachilli') >= 0 || index(hay, 'chilli') >= 0) return 'CoovaChilli';
+	if (index(hay, 'gogo') >= 0 || index(hay, 'viasat') >= 0 || index(hay, 'panasonic') >= 0 || index(hay, 'inflight') >= 0) return 'In-Flight Wi-Fi';
+	return 'Generic Captive Portal';
+}
+
+function detectBlocker(url, html) {
+	let hay = lc(`${url}\n${html ?? ''}`);
+	// Never attempt to bypass CAPTCHAs or anti-bot challenges
+	if (
+		index(hay, 'g-recaptcha') >= 0 ||
+		index(hay, 'recaptcha/api') >= 0 ||
+		index(hay, 'hcaptcha') >= 0 ||
+		index(hay, 'cf-turnstile') >= 0 ||
+		index(hay, 'challenges.cloudflare.com') >= 0 ||
+		index(hay, 'altcha') >= 0 ||
+		index(hay, 'arkoselabs') >= 0 ||
+		index(hay, 'funcaptcha') >= 0 ||
+		match(hay, /name=["'][^"']*captcha[^"']*["']/) ||
+		match(hay, /id=["'][^"']*captcha[^"']*["']/)
+	) {
+		return {
+			type: 'captcha',
+			reason: 'CAPTCHA or anti-bot verification detected — open the login page in your browser to complete it directly.'
+		};
+	}
+	// Never auto-submit payment or credit card forms
+	if (
+		match(hay, /name=["'][^"']*(card_?num|cc_?num|credit_?card|cvv|cvc)[^"']*["']/) ||
+		index(hay, 'js.stripe.com') >= 0
+	) {
+		return {
+			type: 'payment',
+			reason: 'Paid Wi-Fi / payment form detected — open the login page in your browser.'
+		};
+	}
+	return null;
+}
+
+function getAttr(tag, attrName) {
+	let re1 = regexp(`${attrName}[ \t\r\n]*=[ \t\r\n]*"([^"]*)"`, 'i');
+	let m = match(tag, re1);
+	if (m) return htmlUnescape(m[1]);
+	let re2 = regexp(`${attrName}[ \t\r\n]*=[ \t\r\n]*'([^']*)'`, 'i');
+	m = match(tag, re2);
+	if (m) return htmlUnescape(m[1]);
+	let re3 = regexp(`${attrName}[ \t\r\n]*=[ \t\r\n]*([^ \t\r\n>"']+)`, 'i');
+	m = match(tag, re3);
+	if (m) return htmlUnescape(m[1]);
+	return '';
+}
+
+function parseForms(html) {
+	let forms = [];
+	if (!html) return forms;
+	let rest = html;
+	let guard = 0;
+	while (guard < 20) {
+		guard++;
+		let fm = match(rest, /<form([^>]*)>/i);
+		if (!fm) break;
+		let startIdx = index(rest, fm[0]);
+		if (startIdx < 0) break;
+		let afterOpen = substr(rest, startIdx + length(fm[0]));
+		let closeMatch = match(afterOpen, /<\/form>/i);
+		let inner = closeMatch ? substr(afterOpen, 0, index(afterOpen, closeMatch[0])) : afterOpen;
+		rest = closeMatch ? substr(afterOpen, index(afterOpen, closeMatch[0]) + length(closeMatch[0])) : '';
+
+		let formTag = fm[0];
+		let action = getAttr(formTag, 'action');
+		let method = uc(getAttr(formTag, 'method') || 'GET');
+		if (method != 'POST') method = 'GET';
+		let formId = lc(getAttr(formTag, 'id') + ' ' + getAttr(formTag, 'name') + ' ' + action);
+
+		// Parse <input> and <button> inside form
+		let fields = [];
+		let ir = inner;
+		let iguard = 0;
+		while (iguard < 100) {
+			iguard++;
+			let im = match(ir, /<(input|button|select)([^>]*)>/i);
+			if (!im) break;
+			let pos = index(ir, im[0]);
+			if (pos < 0) break;
+			ir = substr(ir, pos + length(im[0]));
+			let tagName = lc(im[1]);
+			let tag = im[0];
+			let name = getAttr(tag, 'name');
+			let ftype = lc(getAttr(tag, 'type') || (tagName == 'button' ? 'submit' : 'text'));
+			let val = getAttr(tag, 'value');
+			let placeholder = getAttr(tag, 'placeholder');
+			let fid = getAttr(tag, 'id');
+			let required = !!match(tag, /[ \t\r\n]required([ \t\r\n=>]|$)/i);
+			let checked = !!match(tag, /[ \t\r\n]checked([ \t\r\n=>]|$)/i);
+			push(fields, { tagName, name, type: ftype, value: val, placeholder, id: fid, required, checked });
+		}
+
+		// Score form to prioritize real login/accept forms over search/logout/language forms
+		let score = 10;
+		if (index(formId, 'logout') >= 0 || index(formId, 'search') >= 0 || index(formId, 'lang') >= 0) score -= 50;
+		if (index(formId, 'login') >= 0 || index(formId, 'auth') >= 0 || index(formId, 'accept') >= 0 || index(formId, 'guest') >= 0 || index(formId, 'portal') >= 0 || index(formId, 'connect') >= 0) score += 20;
+		if (method == 'POST') score += 5;
+		if (length(fields) > 0) score += 5;
+
+		push(forms, { action, method, formId, fields, score });
+	}
+	forms = sort(forms, (a, b) => b.score - a.score);
+	return forms;
+}
+
+function findClickThroughLink(pageUrl, html) {
+	if (!html) return '';
+	let rest = html;
+	let guard = 0;
+	while (guard < 80) {
+		guard++;
+		let am = match(rest, /<a([^>]*)>([^<]*)<\/a>/i);
+		if (!am) break;
+		let pos = index(rest, am[0]);
+		if (pos < 0) break;
+		rest = substr(rest, pos + length(am[0]));
+		let href = getAttr(am[0], 'href');
+		let text = lc(trim(am[2] || ''));
+		let cls = lc(getAttr(am[0], 'class') + ' ' + getAttr(am[0], 'id') + ' ' + href);
+		if (!href || match(href, /^(javascript:|mailto:|tel:|#)/i)) continue;
+		if (index(text, 'privacy') >= 0 || index(text, 'terms') >= 0 || index(text, 'policy') >= 0 || index(text, 'help') >= 0) continue;
+		if (
+			match(text, /(accept|agree|continue|connect|get online|go online|free wi-?fi|complimentary|start browsing|sign in|log ?in)/) ||
+			match(cls, /(accept|grant|authorize|clickthrough|continue|connect|free_?wifi)/)
+		) {
+			let resolved = resolveUrl(pageUrl, href);
+			if (resolved && resolved != pageUrl) return resolved;
+		}
+	}
+	return '';
+}
+
+function buildSubmission(form, cfg) {
+	let pairs = [];
+	let matched = [];
+	let missing = [];
+	let submitAdded = false;
+
+	for (let f in form.fields) {
+		if (!f.name) continue;
+		let hint = lc(`${f.name} ${f.id} ${f.placeholder}`);
+
+		if (f.type == 'hidden') {
+			push(pairs, [f.name, f.value]);
+			continue;
+		}
+		if (f.type == 'submit') {
+			if (!submitAdded) {
+				push(pairs, [f.name, f.value || 'Submit']);
+				submitAdded = true;
+			}
+			continue;
+		}
+		if (f.type == 'checkbox') {
+			// Auto-accept Terms & Conditions / AUP checkboxes
+			if (f.checked || match(hint, /(term|agree|accept|policy|aup|cond|consent|toc|tos)/) || f.required) {
+				push(pairs, [f.name, f.value || 'on']);
+				push(matched, `checkbox:${f.name}`);
+			}
+			continue;
+		}
+		if (f.type == 'radio') {
+			if (f.checked || match(lc(f.value), /(free|complimentary|standard|guest|basic)/)) {
+				push(pairs, [f.name, f.value]);
+				push(matched, `radio:${f.name}`);
+			}
+			continue;
+		}
+		if (f.type == 'button' || f.type == 'reset' || f.type == 'file' || f.type == 'image') {
+			continue;
+		}
+
+		// Text / email / password / number fields
+		if (match(hint, /(room|rm_?num|suite|cabin|unit)/)) {
+			if (cfg.room_number) {
+				push(pairs, [f.name, cfg.room_number]);
+				push(matched, `room:${f.name}`);
+			} else {
+				push(missing, `Room Number (${f.name})`);
+			}
+		} else if (match(hint, /(last_?name|lname|surname|family_?name|guest_?name)/)) {
+			if (cfg.last_name) {
+				push(pairs, [f.name, cfg.last_name]);
+				push(matched, `last_name:${f.name}`);
+			} else {
+				push(missing, `Last Name (${f.name})`);
+			}
+		} else if (f.type == 'email' || match(hint, /(e-?mail|mail)/)) {
+			if (cfg.email) {
+				push(pairs, [f.name, cfg.email]);
+				push(matched, `email:${f.name}`);
+			} else {
+				push(missing, `Email (${f.name})`);
+			}
+		} else if (match(hint, /(voucher|passcode|access_?code|promo|coupon|pin|code|password|pass)/)) {
+			if (cfg.access_code) {
+				push(pairs, [f.name, cfg.access_code]);
+				push(matched, `access_code:${f.name}`);
+			} else if (f.required || f.type == 'password') {
+				push(missing, `Access Code / Password (${f.name})`);
+			}
+		} else if (f.value) {
+			push(pairs, [f.name, f.value]);
+		} else if (f.required) {
+			push(missing, f.name);
+		}
+	}
+
+	let encParts = [];
+	for (let p in pairs) {
+		push(encParts, `${urlEncode(p[0])}=${urlEncode(p[1])}`);
+	}
+
+	return {
+		encoded: join('&', encParts),
+		pairCount: length(pairs),
+		matched,
+		missing
+	};
+}
+
+function probeOnlineQuick(trace) {
+	for (let ep in PROBE_ENDPOINTS) {
+		let res = httpRequest({ url: ep.url, method: 'GET', follow: false });
+		if (ep.check(res.code, res.body)) {
+			if (trace) push(trace, `Probe ${ep.name}: ONLINE (HTTP ${res.code})`);
+			return { online: true, endpoint: ep.name, portalUrl: '', code: res.code, body: res.body };
+		}
+		let redir = res.location || extractClientRedirect(ep.url, res.body);
+		if (redir) {
+			if (trace) push(trace, `Probe ${ep.name}: intercepted → ${redir}`);
+			return { online: false, endpoint: ep.name, portalUrl: redir, code: res.code, body: res.body };
+		}
+		if (res.code == 200 && length(res.body) > 40) {
+			if (trace) push(trace, `Probe ${ep.name}: inline splash page returned (HTTP 200, ${length(res.body)} bytes)`);
+			return { online: false, endpoint: ep.name, portalUrl: ep.url, code: res.code, body: res.body };
+		}
+		if (trace) push(trace, `Probe ${ep.name}: no direct internet (HTTP ${res.code})`);
+	}
+	return { online: false, endpoint: 'none', portalUrl: '', code: 0, body: '' };
+}
+
+function acquireLock() {
+	let existing = trim(readfile(LOCK_FILE) ?? '');
+	if (existing && match(existing, /^[0-9]+$/) && access(`/proc/${existing}`, 'f')) {
+		return false;
+	}
+	// Simple PID stamp via /proc/self
+	let pid = '0';
+	let stat = readfile('/proc/self/stat');
+	if (stat) {
+		let m = match(stat, /^([0-9]+)/);
+		if (m) pid = m[1];
+	}
+	writefile(LOCK_FILE, `${pid}\n`);
+	return true;
+}
+
+function releaseLock() {
+	unlink(LOCK_FILE);
+}
+
+function runAutoLogin(dryRun, fromKeepalive) {
+	let cfg = readConfig();
+	let wwan = getWwanInfo();
+	let trace = [];
+	let startedAt = nowSec();
+	let startedPortalMode = false;
+
+	if (!acquireLock()) {
+		let busy = {
+			ok: false,
+			result: 'busy',
+			dry_run: !!dryRun,
+			timestamp: startedAt,
+			ssid: wwan.ssid,
+			vendor: '',
+			portal_url: '',
+			summary: 'Another captive portal auto-login check is already in progress.',
+			trace: ['Skipped: concurrent run locked']
+		};
+		return busy;
+	}
+
+	let finish = function(result, ok, vendor, portalUrl, summary) {
+		releaseLock();
+		let rec = {
+			ok: !!ok,
+			result,
+			dry_run: !!dryRun,
+			from_keepalive: !!fromKeepalive,
+			timestamp: startedAt,
+			duration_sec: max(0, nowSec() - startedAt),
+			ssid: wwan.ssid,
+			vendor: vendor || '',
+			portal_url: sanitizeHttpUrl(portalUrl),
+			summary,
+			trace
+		};
+		if (!dryRun || result != 'busy') writeLast(rec);
+		return rec;
+	};
+
+	if (!access('/usr/bin/curl', 'x')) {
+		push(trace, 'curl binary missing (/usr/bin/curl)');
+		return finish('error', false, '', '', 'curl is not installed on the router — run deploy.sh or apk add curl.');
+	}
+
+	unlink(COOKIE_FILE);
+
+	// Step 1: Check if RFC 8910 DHCP Option 114 already gave us a portal URI
+	if (wwan.captive_portal_uri) {
+		push(trace, `RFC 8910 DHCP Option 114 portal URI: ${wwan.captive_portal_uri}`);
+	}
+
+	// Step 2: Multi-endpoint reachability check
+	let p1 = probeOnlineQuick(trace);
+	if (p1.online) {
+		// If Portal Login Mode was active and we're online, restore safeguards cleanly!
+		let pSt = callPortalHelper('status');
+		if (!dryRun && pSt && pSt.active) {
+			push(trace, 'Internet verified — restoring Captive Portal Login Mode safeguards');
+			callPortalHelper('restore connected');
+		}
+		return finish('already_online', true, '', '', 'Direct internet access verified — no captive portal sign-in needed.');
+	}
+
+	// If keepalive detected offline but auto-login is disabled, just alert via portal probe
+	if (fromKeepalive && !cfg.enabled) {
+		callPortalHelper('probe');
+		push(trace, 'Keep-alive detected captive portal, but Auto-Login is disabled — notified UI banner');
+		return finish('portal_detected', false, '', p1.portalUrl || wwan.captive_portal_uri, 'Captive portal detected during keep-alive check (Auto-Login is off).');
+	}
+
+	// Step 3: Temporarily relax DNS rebind / AdGuard / Kill-Switch so hotel private-IP portal DNS resolves
+	if (!dryRun && cfg.auto_open_portal_mode) {
+		let pSt = callPortalHelper('status');
+		if (!pSt || !pSt.active) {
+			push(trace, 'Temporarily enabling Captive Portal Login Mode (relaxes DNS rebind & pins WWAN DNS)');
+			callPortalHelper('start 300');
+			startedPortalMode = true;
+			// Re-probe now that hotel DNS is pinned
+			p1 = probeOnlineQuick(trace);
+			if (p1.online) {
+				callPortalHelper('restore connected');
+				return finish('already_online', true, '', '', 'Online once WWAN DNS resolved — safeguards restored.');
+			}
+		}
+	}
+
+	// Step 4: Follow portal redirect chain (HTTP 3xx + meta refresh + simple JS location)
+	let curUrl = wwan.captive_portal_uri || p1.portalUrl;
+	let curBody = p1.body || '';
+	if (!curUrl) {
+		return finish('no_portal', false, '', '', 'No internet response and no captive portal redirect detected yet (upstream WAN/WWAN may be offline).');
+	}
+
+	let hops = 0;
+	while (hops < 6) {
+		hops++;
+		let res = httpRequest({ url: curUrl, method: 'GET', follow: false });
+		push(trace, `GET ${curUrl} → HTTP ${res.code} (${length(res.body)}B)`);
+		curBody = res.body || curBody;
+		if (res.location && res.location != curUrl) {
+			curUrl = res.location;
+			continue;
+		}
+		let clientRedir = extractClientRedirect(curUrl, curBody);
+		if (clientRedir && clientRedir != curUrl) {
+			push(trace, `Followed splash redirect → ${clientRedir}`);
+			curUrl = clientRedir;
+			continue;
+		}
+		break;
+	}
+
+	let vendor = detectVendor(curUrl, curBody);
+	push(trace, `Identified portal: ${vendor}`);
+
+	// Step 5: Safety check — never bypass CAPTCHAs or submit payment forms
+	let blocker = detectBlocker(curUrl, curBody);
+	if (blocker) {
+		push(trace, `Stopped safely (${blocker.type}): ${blocker.reason}`);
+		return finish('manual_required', false, vendor, curUrl, blocker.reason);
+	}
+
+	// Step 6: Optional Advanced Custom POST Override
+	if (cfg.custom_post_url && !dryRun) {
+		push(trace, `Submitting custom portal override to ${cfg.custom_post_url}`);
+		let cres = httpRequest({
+			url: cfg.custom_post_url,
+			method: 'POST',
+			body: cfg.custom_post_body || '',
+			referer: curUrl,
+			follow: true
+		});
+		push(trace, `Custom POST → HTTP ${cres.code}`);
+		let verifyC = probeOnlineQuick(trace);
+		if (verifyC.online) {
+			if (startedPortalMode || cfg.auto_open_portal_mode) callPortalHelper('restore connected');
+			return finish('success', true, vendor, curUrl, `Signed in via custom override (${vendor}) and restored router safeguards.`);
+		}
+	}
+
+	// Step 7: Parse HTML forms and attempt smart auto-fill / click-through
+	let forms = parseForms(curBody);
+	let clickLink = findClickThroughLink(curUrl, curBody);
+
+	if (length(forms) > 0) {
+		let best = forms[0];
+		let actionUrl = resolveUrl(curUrl, best.action || '');
+		let sub = buildSubmission(best, cfg);
+		push(trace, `Primary form: ${best.method} ${actionUrl} (${sub.pairCount} fields, matched: ${length(sub.matched) ? join(', ', sub.matched) : 'hidden/default only'})`);
+
+		if (length(sub.missing) > 0) {
+			let msg = `Portal (${vendor}) requires missing trip field(s): ${join(', ', sub.missing)}. Fill them in Trip Auto-Fill Credentials or open the login page manually.`;
+			push(trace, msg);
+			return finish('manual_required', false, vendor, curUrl, msg);
+		}
+
+		if (dryRun) {
+			return finish('dry_run', true, vendor, curUrl, `Dry-run: detected ${vendor} form (${best.method} → ${actionUrl}) ready to auto-submit (${sub.pairCount} fields).`);
+		}
+
+		let submitUrl = actionUrl;
+		let reqOpts = { url: submitUrl, method: best.method, referer: curUrl, follow: true };
+		if (best.method == 'POST') {
+			reqOpts.body = sub.encoded;
+		} else if (sub.encoded) {
+			reqOpts.url = submitUrl + (index(submitUrl, '?') >= 0 ? '&' : '?') + sub.encoded;
+		}
+
+		let sres = httpRequest(reqOpts);
+		push(trace, `Submitted form → HTTP ${sres.code} (${length(sres.body)}B)`);
+
+		// Some hotel portals have a 2-step form (e.g. Select Free Tier → Accept Terms)
+		let verify1 = probeOnlineQuick(trace);
+		if (verify1.online) {
+			if (startedPortalMode || cfg.auto_open_portal_mode) callPortalHelper('restore connected');
+			return finish('success', true, vendor, curUrl, `Automatically signed into ${vendor} and restored router safeguards!`);
+		}
+
+		// Step 7b: Try one follow-up click-through/form if step 1 led to a second confirmation page
+		let step2Forms = parseForms(sres.body);
+		let step2Blocker = detectBlocker(submitUrl, sres.body);
+		if (!step2Blocker && length(step2Forms) > 0) {
+			let f2 = step2Forms[0];
+			let sub2 = buildSubmission(f2, cfg);
+			if (length(sub2.missing) == 0 && sub2.pairCount > 0) {
+				let a2 = resolveUrl(submitUrl, f2.action || '');
+				push(trace, `Step 2 confirmation form: ${f2.method} ${a2}`);
+				let o2 = { url: a2, method: f2.method, referer: submitUrl, follow: true };
+				if (f2.method == 'POST') o2.body = sub2.encoded;
+				else if (sub2.encoded) o2.url = a2 + (index(a2, '?') >= 0 ? '&' : '?') + sub2.encoded;
+				httpRequest(o2);
+				let verify2 = probeOnlineQuick(trace);
+				if (verify2.online) {
+					if (startedPortalMode || cfg.auto_open_portal_mode) callPortalHelper('restore connected');
+					return finish('success', true, vendor, curUrl, `Automatically completed 2-step ${vendor} sign-in and restored safeguards!`);
+				}
+			}
+		}
+
+		return finish('manual_required', false, vendor, curUrl, `Submitted ${vendor} form, but portal still requires browser interaction (JS/multi-step or invalid room/code). Open the login page to finish.`);
+	}
+
+	// Step 8: Click-through link fallback (no <form>, just an "Accept / Continue" link)
+	if (clickLink) {
+		push(trace, `Found click-through link: ${clickLink}`);
+		if (dryRun) {
+			return finish('dry_run', true, vendor, curUrl, `Dry-run: detected ${vendor} click-through link (${clickLink}).`);
+		}
+		let lres = httpRequest({ url: clickLink, method: 'GET', referer: curUrl, follow: true });
+		push(trace, `Followed click-through → HTTP ${lres.code}`);
+		let verifyL = probeOnlineQuick(trace);
+		if (verifyL.online) {
+			if (startedPortalMode || cfg.auto_open_portal_mode) callPortalHelper('restore connected');
+			return finish('success', true, vendor, curUrl, `Accepted ${vendor} splash page automatically and restored safeguards!`);
+		}
+		return finish('manual_required', false, vendor, curUrl, `Clicked ${vendor} splash link, but internet is not open yet — open the portal page in your browser.`);
+	}
+
+	return finish('manual_required', false, vendor, curUrl, `Detected ${vendor} splash page (likely JS-rendered SPA without static HTML form). Open the login page in your browser — Captive Portal Login Mode is ready.`);
+}
+
+let action = ARGV[0] || 'status';
+
+if (action == 'status') {
+	print(sprintf('%J\n', {
+		ok: true,
+		curl_installed: !!access('/usr/bin/curl', 'x'),
+		keepalive_running: isKeepaliveRunning(),
+		config: readConfig(),
+		last: readLast()
+	}));
+} else if (action == 'run') {
+	print(sprintf('%J\n', runAutoLogin(false, false)));
+} else if (action == 'dry-run' || action == 'inspect') {
+	print(sprintf('%J\n', runAutoLogin(true, false)));
+} else if (action == 'keepalive-tick') {
+	let wwan = getWwanInfo();
+	if (!wwan.up) {
+		print('{"ok":true,"result":"skipped_wwan_down"}\n');
+		exit(0);
+	}
+	let pSt = callPortalHelper('status');
+	if (pSt && pSt.active) {
+		print('{"ok":true,"result":"skipped_portal_mode_active"}\n');
+		exit(0);
+	}
+	print(sprintf('%J\n', runAutoLogin(false, true)));
+} else {
+	print('{"ok":false,"error":"unknown action"}\n');
+	exit(1);
+}
