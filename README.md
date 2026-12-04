@@ -23,6 +23,24 @@ Pocket-AP runs alongside LuCI at `http://<router-ip>/pocket-ap/` without modifyi
 - **Client Survey & Telemetry**: Passive Open/OWE client survey, RF stats (SNR, airtime, TX retries), top destination/app bandwidth breakdown, and a self-hosted local OpenSpeedTest (`/speedtest/`) for testing Wi-Fi / LAN throughput directly to the router.
 - **System & LuCI Bridge**: CPU/RAM/thermal telemetry, GL-MT3000 hardware side-switch actions, DHCP/static leases, network diagnostics, and a quick switch between Pocket-AP and LuCI.
 
+## Device Support
+
+> **Note:** Pocket-AP has **only been tested on a GL.iNet GL-MT3000 (Beryl AX)** running upstream OpenWrt `25.12.6`. Everything else below is untested and listed based on shared OpenWrt/platform compatibility.
+
+Because Pocket-AP is architecture-independent (`ucode`, `ubus`, `firewall4`, vanilla JS), it should run on most routers running **upstream OpenWrt 23.05 / 24.10 / 25.12+**. For the full feature set (AdGuard Home + 30 MiB OpenSpeedTest RAM payload + USB tethering), **≥256 MB RAM and ≥32 MB free flash** are recommended; the core web UI and `rpcd` plugin alone take <1 MB.
+
+| Device | Target / Platform | Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **GL.iNet GL-MT3000 (Beryl AX)** | `mediatek/filogic` (`mt76`) | **Tested** | Primary dev hardware (OpenWrt 25.12.6); full support including `BTN_0` side switch & HE160 |
+| **Cudy TR3000** | `mediatek/filogic` (`mt76`) | Likely (untested) | Nearly identical MT7981B + Wi-Fi 6 hardware to the GL-MT3000 |
+| **GL.iNet GL-MT6000 (Flint 2)** | `mediatek/filogic` (`mt76`) | Likely (untested) | Same Filogic/`mt76` stack with extra RAM/flash |
+| **OpenWrt One / Banana Pi BPI-R3 Mini** | `mediatek/filogic` (`mt76`) | Likely (untested) | Same Filogic/`mt76` stack |
+| **GL.iNet GL-A1300 (Slate Plus) / GL-AXT1800** | `ipq40xx` / `qualcommax` | Likely (untested) | Requires upstream OpenWrt 23.05+ (not stock GL.iNet 21.02/`iptables` firmware) |
+| **GL.iNet GL-MT1300 (Beryl) / GL-AR750S** | `ramips` / `ath79` | Partial (untested) | Core UI should work; tight RAM/flash for AdGuard Home & OpenSpeedTest payload |
+| **Raspberry Pi 4 / 5 / x86_64 (OpenWrt)** | `bcm27xx` / `x86` | Likely (untested) | Full networking/VPN/tethering/AdGuard/SpeedTest; Wi-Fi features depend on Wi-Fi adapter driver |
+
+*Hardware-specific notes: the physical side-switch handler (`BTN_0`) and board SVG are currently specific to the GL-MT3000 (other boards fall back to a generic graphic). Stock GL.iNet vendor firmware based on older OpenWrt/`iptables` is not supported.*
+
 ## Quick Start
 
 ### Deploy to an OpenWrt router
