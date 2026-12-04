@@ -237,25 +237,23 @@ python3 tests/test_router_ubus.py http://192.168.1.1
 - [x] **15-Second Multi-Pass Channel Utilization Survey**: On-demand dual-band survey on Hotspot with avg/peak busy %, noise floor, neighbor APs, and cleanest channel recommendation
 - [x] **Passive Open & OWE Client Survey**: Dedicated **Client Survey** view + `/usr/libexec/pocket-ap-client-survey` worker
 
-### Phase 2 — High-Impact Travel Router Extensions (AX3000 Backlog)
-- [ ] **Multi-WAN Failover & Priority Ordering (`mwan3`)**: Automatic failover priority (Ethernet WAN → USB Smartphone Tethering → Wi-Fi Repeater) with health probes and instant recovery when an uplink drops.
-- [ ] **Policy-Based VPN Routing (Split Tunneling)**: Per-device, per-domain, or per-subnet VPN routing policies (e.g., route work laptop/streaming box through WireGuard while local hotel/banking/IoT devices bypass directly to WAN).
-- [ ] **One-Click Isolated Guest Wi-Fi Network**: Dedicated Guest SSID on a separate `guest` firewall zone/subnet with AP client isolation, LAN access blocked, optional bandwidth cap, and instant QR code sharing.
-- [ ] **Wi-Fi Repeater Auto-Failover (`travelmate` / Known Network Priority)**: Ordered Saved Wi-Fi Profiles with automatic boot/dropover reconnection across known hotel, office, and hotspot SSIDs.
-- [ ] **WireGuard Server & In-Browser Keypair / QR Generator**: Generate Curve25519/X25519 keypairs + downloadable `.conf` and mobile QR codes right in the browser to run Pocket-AP as a portable VPN server.
-- [ ] **Tailscale Full UI (Exit Node & Subnet Router)**: Interactive Tailscale login URL, Exit Node selector, LAN subnet route advertisement, and MagicDNS toggle directly inside the VPN view.
-- [ ] **DNS Leak Guard (Transparent DNS Interception)**: Optional `nftables` redirect of port 53 (and port 853 DoT block) on LAN so devices with hardcoded `8.8.8.8` / `1.1.1.1` cannot bypass AdGuard Home or VPN DNS.
-- [ ] **SQM / Smart Queue Management (`cake`)**: One-click bufferbloat control for congested hotel, airport, and cellular uplinks so video calls and SSH stay responsive under heavy downloads/uploads.
-- [ ] **Per-Device Bandwidth Limits & Instant Pause**: Pause internet access or apply per-client upload/download caps (`nftables` / `tc`) directly from the DHCP / Connected Clients table.
-- [ ] **USB 3.0 Travel NAS & Media Drop (`ksmbd` / SFTP / MiniDLNA / WebDAV)**: Auto-mount USB flash drives or portable SSDs on the AX3000 USB 3.0 port for local movie streaming and offline file transfer between travel devices.
-- [ ] **Hotel Night Mode (LED Dimming / Radio Schedules)**: Automatically turn off or dim the AX3000 status LED (and optionally schedule Wi-Fi radios) during sleeping hours.
-- [ ] **Tor Transparent Proxy Profile (Optional)**: Route selected LAN devices or a dedicated privacy SSID over Tor via `tor` + `nftables`.
-- [ ] **Travel Config Backup / Restore & One-Click Package Helper (`apk` / `opkg`)**: Export/import a unified backup archive of UCI + `/etc/pocket-ap/` profiles across OpenWrt sysupgrades, and install optional packages (`mwan3`, `sqm-scripts`, `ksmbd-server`, `tailscale`, `tor`) from the UI with live output streaming.
+### Phase 2 — Feasible Travel Router Extensions (Verified on GL-MT3000 / OpenWrt 25.12)
+- [ ] **Native Uplink Priority Ordering (Metric-Based Failover)**: Configure UCI `network.<iface>.metric` priority across Ethernet WAN, USB Smartphone Tethering, and Wi-Fi Repeater directly in Pocket-AP (`netifd`-native, avoids `mwan3`/`iptables-nft` conflicts with `firewall4`).
+- [ ] **Policy-Based VPN Routing (`pbr`)**: Native `nftables` split tunneling (per-device or per-domain WireGuard routing/bypass) via OpenWrt `pbr` (`pbr-1.2.x` in 25.12 `apk`).
+- [ ] **One-Click Isolated Guest Wi-Fi Network**: Native UCI `wireless` + `network` + `dhcp` + `firewall4` `guest` zone with AP client isolation, LAN access blocked, and QR code sharing (zero extra packages).
+- [ ] **Wi-Fi Repeater Auto-Reconnect Priority**: Ordered Saved Wi-Fi Profiles with headless reconnect/failover across known hotel, office, and hotspot SSIDs (via `travelmate` or a lightweight `procd` loop).
+- [ ] **WireGuard Server Setup & Keypair/QR Generator**: Generate X25519 keypairs via router-side `wg genkey`/`wg pubkey` (`wireguard-tools`, already installed) and render downloadable `.conf` + mobile QR codes using `utils/qr.js`.
+- [ ] **Tailscale Control UI (`tailscale`)**: Surface Tailscale login URL, Exit Node picker, LAN subnet route advertisement, and MagicDNS toggle directly inside the VPN view (`tailscale` in 25.12 `apk`).
+- [ ] **DNS Leak Guard (`firewall4` / `nftables`)**: Optional LAN port-53 redirect to local DNS + port-853 DoT block via `/etc/nftables.d/` so devices with hardcoded DNS cannot bypass AdGuard Home or VPN DNS.
+- [ ] **SQM / Smart Queue Management (`sqm-scripts` + `cake`)**: Bufferbloat control for congested hotel, airport, and cellular uplinks (suitable up to ~300–400 Mbps on the MT7981B CPU).
+- [ ] **Per-Device Internet Pause**: One-click LAN client block/unblock by MAC via `firewall4` `nftables` rules from the Connected Clients table (compatible with flow offloading).
+- [ ] **Hotel Night Mode (LED Off & Radio Schedule)**: Turn off the binary GPIO status LEDs (`/sys/class/leds/blue:run`, `white:system` — `max_brightness=1`, on/off only) and/or schedule Wi-Fi radios via `cron`.
+- [ ] **USB Flash Drive File Share (`ksmbd-server` + `block-mount`)**: Lightweight kernel SMB3 auto-mount for low-power USB flash drives on the USB 3.0 port (not intended for high-draw bus-powered SSDs or media transcoding).
+- [ ] **Config Backup & Restore**: Export/import a unified OpenWrt `sysupgrade -b` archive (including `/etc/pocket-ap/` profiles) across firmware upgrades.
 
 ### Phase 3 — Packaging & Release
 - [ ] Build signed `.apk` (OpenWrt 25.12+) and `.ipk` (OpenWrt 23.05/24.10) packages via `openwrt/Makefile`.
-- [ ] End-to-end Playwright/headless browser smoke test suite covering both live router and mock fixtures (desktop + mobile viewports).
-- [ ] Optional plugin API (RaspAP-style extensible sidebar/views).
+- [ ] End-to-end headless browser smoke test suite covering both live router and mock fixtures (desktop + mobile viewports).
 
 ---
 
