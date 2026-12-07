@@ -1091,7 +1091,7 @@ export async function joinWifiRepeater(network, key, options = {}) {
   // causing upstream DHCP servers to re-issue the old MAC's IP (ARP/firewall conflict).
   // `sendclientid: 'hardware'` derives Option 61 from the active STA MAC, and
   // `hostname: '*'` suppresses leaking the router hostname when spoofing a custom MAC.
-  const wwanCfg = { proto: 'dhcp', sendclientid: 'hardware' };
+  const wwanCfg = { proto: 'dhcp', sendclientid: 'hardware', metric: '30' };
   if (cleanMac) {
     wwanCfg.hostname = '*';
   }
@@ -1265,7 +1265,8 @@ export async function deleteStaticLease(sectionId) {
 export async function saveWanConfig(cfg) {
   const vals = {
     proto: cfg.proto || 'dhcp',
-    peerdns: cfg.peerdns ? '1' : '0'
+    peerdns: cfg.peerdns ? '1' : '0',
+    metric: '10'
   };
   if (cfg.proto === 'static') {
     const ip = cfg.ipaddr.trim();
@@ -1321,6 +1322,18 @@ export function parseWireguardConf(text) {
   return out;
 }
 
+async function ensureUplinkMetrics(netUci) {
+  const defaults = { wan: '10', tethering: '20', wwan: '30' };
+  for (const [iface, defMetric] of Object.entries(defaults)) {
+    const sec = netUci?.[iface];
+    if (!sec || sec['.type'] !== 'interface') continue;
+    const cur = Number(sec.metric);
+    if (!Number.isFinite(cur) || cur <= 5) {
+      await uciSet('network', iface, { metric: defMetric }).catch(() => {});
+    }
+  }
+}
+
 export async function importWireguardProfile(ifName, confText) {
   const name = ifName.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 15) || 'wg0';
   const parsed = parseWireguardConf(confText);
@@ -1335,6 +1348,7 @@ export async function importWireguardProfile(ifName, confText) {
   const ifaceVals = {
     proto: 'wireguard',
     disabled: '0',
+    metric: '5',
     private_key: parsed.iface.privatekey,
     addresses
   };
@@ -1347,6 +1361,7 @@ export async function importWireguardProfile(ifName, confText) {
   if (dnsList.length) ifaceVals.dns = dnsList;
 
   const netUci = (await uciGet('network'))?.values ?? {};
+  await ensureUplinkMetrics(netUci);
   if (netUci[name]) {
     await uciSet('network', name, ifaceVals);
     if (!dnsList.length && netUci[name].dns) {
@@ -1403,7 +1418,14 @@ export async function importWireguardProfile(ifName, confText) {
 }
 
 export async function toggleWireguardInterface(name, enable) {
-  await uciSet('network', name, { disabled: enable ? '0' : '1' });
+  const netUci = (await uciGet('network').catch(() => ({ values: {} })))?.values ?? {};
+  await ensureUplinkMetrics(netUci);
+  const wgPatch = { disabled: enable ? '0' : '1' };
+  const curMetric = Number(netUci?.[name]?.metric);
+  if (!Number.isFinite(curMetric) || curMetric === 0 || curMetric >= 10) {
+    wgPatch.metric = '5';
+  }
+  await uciSet('network', name, wgPatch);
   await uciApplyRollback(95);
 }
 

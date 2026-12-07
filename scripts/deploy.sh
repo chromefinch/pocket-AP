@@ -76,14 +76,15 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - \
   etc/hotplug.d/iface/95-pocket-ap-portal \
   etc/hotplug.d/iface/96-pocket-ap-apsta \
   etc/hotplug.d/iface/97-pocket-ap-adguard \
+  etc/hotplug.d/iface/98-pocket-ap-wg-route \
   etc/hotplug.d/net/95-pocket-ap-tether \
   | rssh 'tar -C / -xf -'
 
 # 3. Enforce root ownership, permissions, install/configure AdGuard Home + ucode-mod-socket + curl + USB tethering + OpenSpeedTest, and reload rpcd
 rssh '
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
+  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/iface/98-pocket-ap-wg-route /etc/hotplug.d/net/95-pocket-ap-tether
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/net/95-pocket-ap-tether
+  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/iface/98-pocket-ap-wg-route /etc/hotplug.d/net/95-pocket-ap-tether
 
   if [ ! -x /usr/bin/curl ]; then
     echo "==> Installing curl (for Hotel/Airport Captive Portal Auto-Login)..."
@@ -147,6 +148,35 @@ rssh '
   fi
   if [ -f /etc/pocket-ap/ttl.json ]; then
     /usr/libexec/pocket-ap-ttl apply >/dev/null 2>&1 || true
+  fi
+
+  # Ensure distinct uplink/WireGuard routing metrics (wg=5, wan=10, tethering=20, wwan=30)
+  # so disabling a 0.0.0.0/0 WireGuard tunnel never clobbers the underlying default route.
+  _MCHG=0
+  for _pair in wan:10 tethering:20 wwan:30; do
+    _if="${_pair%%:*}"
+    _m="${_pair##*:}"
+    if uci -q get "network.${_if}" >/dev/null 2>&1; then
+      _cm="$(uci -q get "network.${_if}.metric" 2>/dev/null || echo 0)"
+      case "$_cm" in ""|*[!0-9]*) _cm=0 ;; esac
+      if [ "$_cm" -le 5 ]; then
+        uci -q set "network.${_if}.metric=${_m}"
+        _MCHG=1
+      fi
+    fi
+  done
+  for _wgif in $(uci -q show network | sed -nE "s/^network\.([^.=]+)\.proto=.wireguard.$/\1/p"); do
+    _wm="$(uci -q get "network.${_wgif}.metric" 2>/dev/null || echo 0)"
+    case "$_wm" in ""|*[!0-9]*) _wm=0 ;; esac
+    if [ "$_wm" -eq 0 ] || [ "$_wm" -ge 10 ]; then
+      uci -q set "network.${_wgif}.metric=5"
+      _MCHG=1
+    fi
+  done
+  if [ "$_MCHG" = "1" ]; then
+    echo "==> Applying distinct uplink & WireGuard routing metrics (wg=5, wan=10, tethering=20, wwan=30)..."
+    uci -q commit network
+    ubus call network reload >/dev/null 2>&1 || true
   fi
 
   echo "==> Enabling OpenSpeedTest RAM payload (/www/speedtest/)..."

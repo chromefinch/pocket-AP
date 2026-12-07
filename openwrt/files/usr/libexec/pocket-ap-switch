@@ -114,7 +114,19 @@ do_wireguard() {
 		return
 	fi
 
+	# Ensure underlying uplinks have metrics > 5 so WireGuard (metric 5) never clobbers default routes
+	for _pair in wan:10 tethering:20 wwan:30; do
+		_if="${_pair%%:*}"
+		_m="${_pair##*:}"
+		if uci -q get "network.${_if}" >/dev/null 2>&1; then
+			_cm="$(uci -q get "network.${_if}.metric" || echo 0)"
+			case "$_cm" in ''|*[!0-9]*) _cm=0 ;; esac
+			[ "$_cm" -le 5 ] && uci -q set "network.${_if}.metric=${_m}"
+		fi
+	done
+
 	if [ "$WANT" = "on" ]; then
+		uci -q set "network.${IFACE}.metric=5"
 		uci -q set "network.${IFACE}.disabled=0"
 		uci -q commit network
 		ubus call network reload >/dev/null 2>&1 || true

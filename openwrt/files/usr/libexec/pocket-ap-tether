@@ -88,14 +88,16 @@ cmd_attach() {
 	CUR_DIS="$(uci -q get network.tethering.disabled || true)"
 	CUR_SCID="$(uci -q get network.tethering.sendclientid || true)"
 
+	CUR_METRIC="$(uci -q get network.tethering.metric || true)"
+
 	CHANGED=0
-	if [ "$CUR_PROTO" != "dhcp" ] || [ "$CUR_DEV" != "$DEV" ] || [ "$CUR_DIS" = "1" ] || [ "$CUR_SCID" != "hardware" ]; then
+	if [ "$CUR_PROTO" != "dhcp" ] || [ "$CUR_DEV" != "$DEV" ] || [ "$CUR_DIS" = "1" ] || [ "$CUR_SCID" != "hardware" ] || [ "$CUR_METRIC" != "20" ]; then
 		uci -q set network.tethering=interface
 		uci -q set network.tethering.proto='dhcp'
 		uci -q set "network.tethering.device=$DEV"
 		uci -q set network.tethering.sendclientid='hardware'
 		uci -q set network.tethering.disabled='0'
-		uci -q set network.tethering.metric='10'
+		uci -q set network.tethering.metric='20'
 		uci -q commit network
 		CHANGED=1
 	fi

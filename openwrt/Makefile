@@ -56,6 +56,7 @@ define Package/pocket-ap/install
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/95-pocket-ap-portal $(1)/etc/hotplug.d/iface/95-pocket-ap-portal
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/96-pocket-ap-apsta $(1)/etc/hotplug.d/iface/96-pocket-ap-apsta
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/97-pocket-ap-adguard $(1)/etc/hotplug.d/iface/97-pocket-ap-adguard
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/98-pocket-ap-wg-route $(1)/etc/hotplug.d/iface/98-pocket-ap-wg-route
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
 	$(INSTALL_BIN) ./files/etc/hotplug.d/net/95-pocket-ap-tether $(1)/etc/hotplug.d/net/95-pocket-ap-tether
 	$(INSTALL_DIR) $(1)/etc/uci-defaults

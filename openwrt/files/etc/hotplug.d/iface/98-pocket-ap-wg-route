@@ -1,0 +1,59 @@
+#!/bin/sh
+# Pocket-AP WireGuard transition guard:
+# 1. On WireGuard ifdown, ensures an underlying wan/tethering/wwan default route is present
+#    (defense-in-depth alongside distinct interface metrics: wg=5, wan=10, tethering=20, wwan=30).
+# 2. On WireGuard ifup/ifdown, resets AdGuard Home's upstream HTTP/2 DoH connection pool and
+#    flushes dnsmasq so DNS does not stall on sockets bound to the previous tunnel/WAN source IP.
+
+[ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifdown" ] || exit 0
+[ -n "${INTERFACE:-}" ] || exit 0
+
+PROTO="$(uci -q get "network.${INTERFACE}.proto" 2>/dev/null || true)"
+[ "$PROTO" = "wireguard" ] || exit 0
+
+restore_default_route_if_missing() {
+	[ -n "$(ip -4 route show default 2>/dev/null || true)" ] && return 0
+	for _if in wan tethering wwan; do
+		_st="$(ubus call "network.interface.${_if}" status 2>/dev/null || true)"
+		[ -n "$_st" ] || continue
+		_up="$(printf '%s' "$_st" | jsonfilter -e '@.up' 2>/dev/null || echo false)"
+		[ "$_up" = "true" ] || continue
+		_gw="$(printf '%s' "$_st" | jsonfilter -e '@.route[@.target="0.0.0.0"].nexthop' 2>/dev/null | head -n 1 || true)"
+		_dev="$(printf '%s' "$_st" | jsonfilter -e '@.l3_device' 2>/dev/null || true)"
+		[ -z "$_dev" ] && _dev="$(printf '%s' "$_st" | jsonfilter -e '@.device' 2>/dev/null || true)"
+		_src="$(printf '%s' "$_st" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null || true)"
+		_m="$(uci -q get "network.${_if}.metric" 2>/dev/null || echo 30)"
+		case "$_m" in ''|*[!0-9]*) _m=30 ;; esac
+		if [ -n "$_gw" ] && [ -n "$_dev" ]; then
+			if [ -n "$_src" ]; then
+				ip -4 route replace default via "$_gw" dev "$_dev" src "$_src" metric "$_m" 2>/dev/null || true
+			else
+				ip -4 route replace default via "$_gw" dev "$_dev" metric "$_m" 2>/dev/null || true
+			fi
+			logger -t pocket-ap-wg "Restored missing IPv4 default route via ${_if} (${_gw} dev ${_dev} metric ${_m})"
+			return 0
+		fi
+	done
+	return 1
+}
+
+(
+	sleep 1
+	[ "$ACTION" = "ifdown" ] && restore_default_route_if_missing
+
+	# Debounce rapid restarts with a simple stamp lock
+	STAMP_FILE="/tmp/pocket-ap-wg-dns.stamp"
+	NOW="$(date +%s)"
+	PREV="$(cat "$STAMP_FILE" 2>/dev/null || echo 0)"
+	case "$PREV" in ''|*[!0-9]*) PREV=0 ;; esac
+	if [ $((NOW - PREV)) -ge 2 ]; then
+		echo "$NOW" > "$STAMP_FILE"
+		killall -HUP dnsmasq 2>/dev/null || true
+		if [ -x /etc/init.d/adguardhome ] && pidof AdGuardHome >/dev/null 2>&1; then
+			logger -t pocket-ap-wg "Resetting AdGuard Home DoH pool after ${INTERFACE} ${ACTION}"
+			/etc/init.d/adguardhome restart >/dev/null 2>&1 || true
+		fi
+	fi
+) </dev/null >/dev/null 2>&1 &
+
+exit 0
