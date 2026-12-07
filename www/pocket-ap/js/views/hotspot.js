@@ -126,10 +126,10 @@ let activeTab = 'basic';
 let selectedRadioId = null;
 let showPassword = false;
 
-// Per-radio 15-second channel utilization survey state & cache (manual trigger only)
-const SURVEY_DURATION_MS = 15000;
+// Per-radio 3-sweep channel utilization survey state & cache (manual trigger only)
+const SURVEY_SWEEPS = 3;
 const surveyCache = {};     // radioId -> surveyResult
-const surveyActive = {};    // radioId -> { cancelled: boolean, pass: number, remainingSec: number, progressPct: number }
+const surveyActive = {};    // radioId -> { cancelled: boolean, pass: number, activeSweep: number, totalSweeps: number, progressPct: number }
 const surveyError = {};     // radioId -> string
 const pendingChannelPick = {}; // radioId -> string (user-clicked channel before Save)
 
@@ -153,12 +153,12 @@ function renderRadioSurveyPanel(rad) {
         <span style="display:flex; align-items:center; gap:7px;">
           <span class="spinner spinner-sm"></span>
           <strong>Surveying ${esc(rad.bandLabel)}…</strong>
-          <span class="hint mono">${running.pass > 0 ? `Pass ${running.pass}` : 'Starting pass 1'} · ${running.remainingSec}s left</span>
+          <span class="hint mono">Sweep ${running.activeSweep || 1} / ${running.totalSweeps || SURVEY_SWEEPS}</span>
         </span>
         <button type="button" class="btn btn-sm" data-stop-survey="${esc(rad.id)}">Stop</button>
       </div>
       <div class="meter" style="margin-top:2px;">
-        <div class="meter-fill" style="width:${Math.max(4, running.progressPct || 0)}%;"></div>
+        <div class="meter-fill" style="width:${Math.max(8, running.progressPct || 0)}%;"></div>
       </div>
     </div>
   ` : '';
@@ -167,17 +167,17 @@ function renderRadioSurveyPanel(rad) {
   if (err && !running) {
     bodyHtml = `<div class="banner warn" style="margin:0;">${icon('alert')}<div>${esc(err)}</div></div>`;
   } else if (!hasIface) {
-    bodyHtml = `<div class="hint" style="padding:24px 8px; text-align:center;">Radio is powered off. Start the ${esc(rad.bandLabel)} AP (or connect Wi-Fi Client) to run a 15s channel survey.</div>`;
+    bodyHtml = `<div class="hint" style="padding:24px 8px; text-align:center;">Radio is powered off. Start the ${esc(rad.bandLabel)} AP (or connect Wi-Fi Client) to run a 3-sweep channel survey.</div>`;
   } else if (!data && !running) {
     bodyHtml = `
       <div class="hint" style="padding:24px 8px; text-align:center;">
         ${rad.clientCount > 0
-          ? `${rad.clientCount} wireless client${rad.clientCount === 1 ? '' : 's'} connected — click <strong>15s Survey (${esc(rad.bandShort)})</strong> to sample average &amp; peak channel utilization.`
-          : `Click <strong>15s Survey (${esc(rad.bandShort)})</strong> to run a multi-pass 15-second channel utilization survey.`}
+          ? `${rad.clientCount} wireless client${rad.clientCount === 1 ? '' : 's'} connected — click <strong>3-Sweep (${esc(rad.bandShort)})</strong> to sample average &amp; peak channel utilization.`
+          : `Click <strong>3-Sweep (${esc(rad.bandShort)})</strong> to run a 3-pass channel utilization survey.`}
       </div>
     `;
   } else if (!data && running) {
-    bodyHtml = `${progressHtml}<div class="hint" style="padding:22px 8px; text-align:center;">Collecting initial pass on <code>${esc(rad.activeIfname || rad.staIfname || rad.id)}</code>…</div>`;
+    bodyHtml = `${progressHtml}<div class="hint" style="padding:22px 8px; text-align:center;">Running sweep 1 of ${SURVEY_SWEEPS} on <code>${esc(rad.activeIfname || rad.staIfname || rad.id)}</code>…</div>`;
   } else {
     const rec = data.recommended;
     const recBusy = rec?.busyPct != null ? `avg ${rec.busyPct.toFixed(0)}%` : `score ${rec?.score ?? 0}`;
@@ -205,19 +205,23 @@ function renderRadioSurveyPanel(rad) {
         : '';
 
     const barsHtml = `
-      <div class="ch-bars" role="list" aria-label="${esc(rad.bandLabel)} 15-second channel utilization survey">
+      <div class="ch-bars" role="list" aria-label="${esc(rad.bandLabel)} 3-sweep channel utilization survey">
         ${data.channels.map((c) => {
           const pct = c.busyPct != null ? c.busyPct : c.score;
-          const heightPct = Math.max(7, Math.min(100, pct));
-          const showPeak = c.peakBusyPct != null && c.busyPct != null && c.peakBusyPct > c.busyPct + 4;
-          const peakBottom = showPeak ? Math.min(97, Math.max(10, c.peakBusyPct)) : 0;
+          const heightPct = pct > 0 ? Math.max(6, Math.min(100, pct)) : 3;
+          const showPeak = c.peakBusyPct != null && c.busyPct != null && c.peakBusyPct > c.busyPct + 2;
+          const peakHeightPct = showPeak ? Math.max(heightPct + 3, Math.min(100, c.peakBusyPct)) : 0;
           const cls = barHealthCls(c);
           const isRec = rec && rec.channel === c.channel && !data.staLockedChannel;
           const isCur = c.isCurrent || (picked && String(picked) === String(c.channel));
+          const sweepBreakdown = Array.isArray(c.sweepBusyPcts) && c.sweepBusyPcts.length
+            ? `Sweeps (${c.sweepBusyPcts.length}): ${c.sweepBusyPcts.map((v) => `${v}%`).join(' · ')}`
+            : '';
           const tip = [
             `Channel ${c.channel}${c.freq ? ` (${c.freq} MHz)` : ''}`,
-            c.busyPct != null ? `Avg busy: ${c.busyPct}%${c.peakBusyPct != null ? ` · Peak burst: ${c.peakBusyPct}%` : ''}` : `Congestion score: ${c.score}%`,
-            c.dwellMs > 0 ? `Sampled dwell: ${c.dwellMs >= 1000 ? `${(c.dwellMs / 1000).toFixed(1)}s` : `${c.dwellMs} ms`} (${data.passes} pass${data.passes === 1 ? '' : 'es'})` : '',
+            c.busyPct != null ? `3-Sweep Avg: ${c.busyPct}%${c.peakBusyPct != null ? ` · Peak: ${c.peakBusyPct}%` : ''}` : `Congestion score: ${c.score}%`,
+            sweepBreakdown,
+            c.dwellMs > 0 ? `Total dwell: ${c.dwellMs >= 1000 ? `${(c.dwellMs / 1000).toFixed(1)}s` : `${c.dwellMs} ms`}` : '',
             c.noiseDbm != null ? `Noise floor: ${c.noiseDbm} dBm` : '',
             `Co-channel APs: ${c.apCount}${c.strongestDbm != null ? ` (strongest ${c.strongestDbm} dBm)` : ''}`,
             c.overlapCount > 0 ? `Overlapping neighbor APs (±2 ch): ${c.overlapCount}` : '',
@@ -232,10 +236,10 @@ function renderRadioSurveyPanel(rad) {
               title="${esc(tip)}">
               <span class="ch-bar-pct">${c.busyPct != null ? `${Math.round(c.busyPct)}%` : `${c.score}`}</span>
               <div class="ch-bar-track">
+                ${showPeak ? `<div class="ch-bar-peak-range ${cls}" style="height:${peakHeightPct.toFixed(0)}%;"></div>` : ''}
                 <div class="ch-bar-fill ${cls}" style="height:${heightPct.toFixed(0)}%;"></div>
-                ${showPeak ? `<div class="ch-bar-peak" style="bottom:${peakBottom.toFixed(0)}%;"></div>` : ''}
               </div>
-              <span class="ch-bar-num">${c.channel}${isRec ? '★' : ''}</span>
+              <span class="ch-bar-num">${c.channel}${isRec ? '<span class="ch-bar-star">★</span>' : ''}</span>
               <span class="ch-bar-aps">${c.apCount}ap</span>
             </button>
           `;
@@ -249,7 +253,7 @@ function renderRadioSurveyPanel(rad) {
       ${recHtml}
       ${barsHtml}
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:0.72rem; color:var(--text-dim);">
-        <span>${data.totalAps} neighbor APs · ${data.passes} pass${data.passes === 1 ? '' : 'es'} (${data.durationSec}s) · Click any bar to select</span>
+        <span>${data.totalAps} neighbor APs · ${data.passes}/${data.totalSweeps || SURVEY_SWEEPS} sweep${data.passes === 1 ? '' : 's'} (${data.durationSec}s) · Click any bar to select</span>
         <span class="mono">${data.complete ? `Surveyed ${esc(metaTime)}` : 'Updating live…'}</span>
       </div>
     `;
@@ -264,7 +268,7 @@ function renderRadioSurveyPanel(rad) {
           <span class="pill">Now: Ch ${esc(rad.liveChannel)}</span>
         </div>
         <button type="button" class="btn btn-sm" data-survey-radio="${esc(rad.id)}" ${running || !hasIface ? 'disabled' : ''}>
-          ${icon('refresh', 'icon-sm')} ${running ? `Surveying (${running.remainingSec}s)…` : `15s Survey (${esc(rad.bandShort)})`}
+          ${icon('refresh', 'icon-sm')} ${running ? `Sweep ${running.activeSweep || 1}/${running.totalSweeps || SURVEY_SWEEPS}…` : `3-Sweep (${esc(rad.bandShort)})`}
         </button>
       </div>
       ${bodyHtml}
@@ -385,16 +389,16 @@ export const hotspotView = {
         </div>
       ` : ''}
 
-      <!-- Dual-Band 15-Second Channel Utilization Survey -->
+      <!-- Dual-Band 3-Sweep Channel Utilization Survey -->
       <div class="card" id="hs-survey-card">
         <div class="card-header">
           <div class="card-title">
             ${icon('chart')} Channel Utilization Survey
-            <span class="pill">15s Multi-Pass · 2.4 GHz &amp; 5 GHz</span>
+            <span class="pill">3-Sweep Multi-Pass · 2.4 GHz &amp; 5 GHz</span>
           </div>
           <div style="display:flex; gap:8px; align-items:center;">
             <button type="button" class="btn btn-sm" id="hs-survey-all">
-              ${icon('refresh', 'icon-sm')} Run 15s Survey (All Bands)
+              ${icon('refresh', 'icon-sm')} Run 3-Sweep Survey (All Bands)
             </button>
           </div>
         </div>
@@ -404,7 +408,7 @@ export const hotspotView = {
           </div>
         </div>
         <div class="card-footer">
-          <span>Runs multiple <code>nl80211</code> survey + <code>iwinfo.scan</code> passes over 15s to capture average busy %, peak bursts (red tick), noise floor &amp; neighbor APs.</span>
+          <span>Runs 3 sequential <code>nl80211</code> survey + <code>iwinfo.scan</code> sweeps. Solid bar = 3-sweep avg busy % · Translucent cap = peak sweep (hover any bar for per-sweep breakdown).</span>
           <span>★ Cleanest non-DFS / non-overlapping channel · Teal box = current</span>
         </div>
       </div>
@@ -472,8 +476,8 @@ export const hotspotView = {
                         return `<option value="${esc(ch)}" ${String(effectiveCh) === String(ch) ? 'selected' : ''}>${ch === 'auto' ? 'Auto' : `Channel ${ch}${extra}`}</option>`;
                       }).join('')}
                     </select>
-                    <button type="button" class="btn btn-sm" id="hs-ch-survey-btn" data-survey-radio="${esc(r.id)}" title="Run 15-second channel utilization survey on ${esc(r.bandLabel)}" ${surveyActive[r.id] || !(r.activeIfname || r.staIfname) ? 'disabled' : ''}>
-                      ${surveyActive[r.id] ? `${surveyActive[r.id].remainingSec}s` : 'Survey'}
+                    <button type="button" class="btn btn-sm" id="hs-ch-survey-btn" data-survey-radio="${esc(r.id)}" title="Run 3-sweep channel utilization survey on ${esc(r.bandLabel)}" ${surveyActive[r.id] || !(r.activeIfname || r.staIfname) ? 'disabled' : ''}>
+                      ${surveyActive[r.id] ? `${surveyActive[r.id].activeSweep || 1}/${surveyActive[r.id].totalSweeps || SURVEY_SWEEPS}` : 'Survey'}
                     </button>
                   </div>
                 </div>
@@ -786,25 +790,28 @@ export const hotspotView = {
       const inlineBtn = container.querySelector('#hs-ch-survey-btn');
       if (inlineBtn) {
         inlineBtn.disabled = !!surveyActive[curR.id] || !(curR.activeIfname || curR.staIfname);
-        inlineBtn.textContent = surveyActive[curR.id] ? `${surveyActive[curR.id].remainingSec}s` : 'Survey';
+        inlineBtn.textContent = surveyActive[curR.id]
+          ? `${surveyActive[curR.id].activeSweep || 1}/${surveyActive[curR.id].totalSweeps || SURVEY_SWEEPS}`
+          : 'Survey';
       }
     };
 
     const runSurvey = async (rad) => {
       if (!rad || surveyActive[rad.id]) return;
       if (!(rad.activeIfname || rad.staIfname)) return;
-      const runState = { cancelled: false, pass: 0, remainingSec: Math.round(SURVEY_DURATION_MS / 1000), progressPct: 0 };
+      const runState = { cancelled: false, pass: 0, activeSweep: 1, totalSweeps: SURVEY_SWEEPS, progressPct: 10 };
       surveyActive[rad.id] = runState;
       delete surveyError[rad.id];
       updateSurveyGridUi();
       try {
         const result = await surveyRadioChannels(rad, {
-          durationMs: SURVEY_DURATION_MS,
+          sweeps: SURVEY_SWEEPS,
           isCancelled: () => runState.cancelled,
           onProgress: (partial, meta) => {
             if (partial) surveyCache[rad.id] = partial;
             runState.pass = meta.pass;
-            runState.remainingSec = meta.remainingSec;
+            runState.activeSweep = meta.activeSweep || runState.activeSweep;
+            runState.totalSweeps = meta.totalSweeps || SURVEY_SWEEPS;
             runState.progressPct = meta.progressPct;
             updateSurveyGridUi();
           }
@@ -812,7 +819,7 @@ export const hotspotView = {
         surveyCache[rad.id] = result;
         if (result.recommended && !runState.cancelled) {
           pushToast(
-            `${rad.bandLabel} 15s survey complete (${result.passes} passes, ${result.totalAps} APs): cleanest is Ch ${result.recommended.channel}${result.recommended.busyPct != null ? ` (avg ${Math.round(result.recommended.busyPct)}% busy)` : ''}.`,
+            `${rad.bandLabel} 3-sweep survey complete (${result.passes} sweeps, ${result.totalAps} APs): cleanest is Ch ${result.recommended.channel}${result.recommended.busyPct != null ? ` (avg ${Math.round(result.recommended.busyPct)}% busy)` : ''}.`,
             'good',
             5000
           );

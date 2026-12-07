@@ -1521,12 +1521,13 @@ export function getChannelSurvey(device) {
 }
 
 /**
- * Conducts a multi-pass 15-second Channel Utilization Survey on one radio
- * (repeated iwinfo.scan + nl80211 survey dumps over the survey window) to measure
- * average busy %, peak burst %, noise floor, total dwell ms, and all nearby BSSIDs,
- * then ranks the cleanest non-overlapping / non-DFS channel for Hotspot setup.
+ * Conducts a 3-sweep multi-pass Channel Utilization Survey on one radio
+ * (3 sequential iwinfo.scan + nl80211 survey dump passes, with no wall-clock cutoff)
+ * to measure average busy %, peak sweep %, noise floor, total dwell ms, and all
+ * nearby BSSIDs, then ranks the cleanest non-overlapping / non-DFS channel.
  */
-export async function surveyRadioChannels(radio, { durationMs = 15000, onProgress = null, isCancelled = null } = {}) {
+export async function surveyRadioChannels(radio, { sweeps = 3, onProgress = null, isCancelled = null } = {}) {
+  const totalSweeps = Math.max(1, Math.min(10, Number(sweeps) || 3));
   const targets = [...new Set([radio.activeIfname, radio.staIfname, radio.id].filter(Boolean))];
   if (!targets.length) {
     throw new Error(`${radio.bandLabel} (${radio.id}) has no active interface to survey.`);
@@ -1543,14 +1544,13 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
   const ownBssid = String(radio.bssid || '').toUpperCase();
   const liveCh = Number(radio.liveChannel);
 
-  // Per-channel running accumulators across the 15s survey window
+  // Per-channel accumulators across the 3 sweeps
   const acc = new Map();
   for (const ch of candidateList) {
     acc.set(ch, {
       freq: null,
       totalTimeMs: 0,
-      totalBusyMs: 0,
-      passBusySamples: [],
+      sweepBusyPcts: [],
       noiseSamples: []
     });
   }
@@ -1565,14 +1565,13 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
     const neighborAps = [...seenAps.values()];
     const channels = candidateList.map((ch) => {
       const a = acc.get(ch);
-      const avgBusy = a.totalTimeMs > 0
-        ? Number(Math.min(100, Math.max(0, (a.totalBusyMs * 100) / a.totalTimeMs)).toFixed(1))
-        : (a.passBusySamples.length
-          ? Number((a.passBusySamples.reduce((x, y) => x + y, 0) / a.passBusySamples.length).toFixed(1))
-          : null);
-      const peakBusy = a.passBusySamples.length
-        ? Number(Math.min(100, Math.max(...a.passBusySamples)).toFixed(1))
-        : avgBusy;
+      const samples = a.sweepBusyPcts;
+      const avgBusy = samples.length
+        ? Number((samples.reduce((x, y) => x + y, 0) / samples.length).toFixed(1))
+        : null;
+      const peakBusy = samples.length
+        ? Number(Math.max(...samples).toFixed(1))
+        : null;
       const noiseDbm = a.noiseSamples.length
         ? Math.round(a.noiseSamples.reduce((x, y) => x + y, 0) / a.noiseSamples.length)
         : null;
@@ -1588,7 +1587,7 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
         ? Math.max(...coAps.map((ap) => ap.signal))
         : null;
 
-      // Combined congestion score (0 = empty, 100 = saturated): weighs avg busy + burst peak + neighbors
+      // Combined congestion score (0 = empty, 100 = saturated): weighs 3-sweep avg + peak + neighbors
       const apPenalty = coAps.length * 4 + overlapAps.length * 2.5 + (strongestDbm != null && strongestDbm > -78 ? (strongestDbm + 78) * 0.55 : 0);
       const rawScore = avgBusy != null
         ? (avgBusy * 0.65) + ((peakBusy ?? avgBusy) * 0.20) + Math.min(30, apPenalty * 0.55)
@@ -1600,6 +1599,7 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
         freq: a.freq,
         busyPct: avgBusy,
         peakBusyPct: peakBusy,
+        sweepBusyPcts: samples.map((v) => Math.round(v)),
         dwellMs: Math.round(a.totalTimeMs),
         noiseDbm,
         apCount: coAps.length,
@@ -1626,6 +1626,7 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
       scannedAt: Date.now(),
       durationSec: Math.max(1, Math.round(elapsedMs / 1000)),
       passes: pass,
+      totalSweeps,
       complete: done,
       totalAps: neighborAps.length,
       channels,
@@ -1664,7 +1665,7 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
 
     pass++;
 
-    // Merge newly observed BSSIDs across passes (retaining strongest signal)
+    // Merge newly observed BSSIDs across sweeps (retaining strongest signal)
     for (const ap of scanResults) {
       const ch = Number(ap?.channel);
       if (!Number.isFinite(ch) || ch <= 0) continue;
@@ -1681,7 +1682,7 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
       }
     }
 
-    // Accumulate per-channel survey dwell & busy counters
+    // Extract one clean utilization sample per channel for this sweep
     const preByCh = new Map();
     for (const s of (preSurvey?.channels ?? [])) preByCh.set(Number(s.channel), s);
     const postByCh = new Map();
@@ -1697,56 +1698,63 @@ export async function surveyRadioChannels(radio, { durationMs = 15000, onProgres
 
       let passTime = 0;
       let passBusy = 0;
-      // Active in-use channel (or accumulating driver with large time_ms): use exact delta
-      if ((post.in_use || post.time_ms > 500) && pre && post.time_ms > pre.time_ms && post.busy_ms >= pre.busy_ms) {
-        passTime = post.time_ms - pre.time_ms;
-        passBusy = post.busy_ms - pre.busy_ms;
+      const isCumulative = !!(post.in_use || post.time_ms > 500);
+      if (isCumulative) {
+        // Active in-use channel (cumulative uptime counter): ONLY accept positive delta —
+        // never fall through and mix lifetime counters into per-sweep samples.
+        if (pre && post.time_ms > pre.time_ms && post.busy_ms >= pre.busy_ms) {
+          passTime = post.time_ms - pre.time_ms;
+          passBusy = post.busy_ms - pre.busy_ms;
+        }
       } else if (post.time_ms > 0) {
-        // Per-scan reset driver (e.g. MediaTek mt76 off-channel ~115 ms dwell): use fresh sample directly
+        // Per-scan reset driver (e.g. MediaTek mt76 off-channel ~80–125 ms dwell):
+        // skip if identical to pre-scan on pass > 1 only when counters didn't change?
+        // Note: mt76 frequently visits each channel for the exact same ~115ms with 0ms busy
+        // on quiet 5 GHz channels, so reading post directly is accurate after iwinfo.scan.
         passTime = post.time_ms;
         passBusy = Math.min(post.time_ms, Math.max(0, post.busy_ms || 0));
       }
 
       if (passTime > 0) {
         a.totalTimeMs += passTime;
-        a.totalBusyMs += passBusy;
-        a.passBusySamples.push(Math.min(100, Math.max(0, (passBusy * 100) / passTime)));
+        const sweepPct = Math.min(100, Math.max(0, (passBusy * 100) / passTime));
+        a.sweepBusyPcts.push(sweepPct);
       }
     }
   };
 
-  // Run multi-pass survey over the 15-second window with live progress updates
-  while (true) {
+  // Run exactly `totalSweeps` passes (default: 3 sweeps) with live progress updates
+  for (let s = 1; s <= totalSweeps; s++) {
     if (isCancelled?.()) break;
+    if (onProgress) {
+      onProgress(null, {
+        pass,
+        activeSweep: s,
+        totalSweeps,
+        elapsedMs: Date.now() - startMs,
+        progressPct: Math.min(96, Math.round(((s - 0.6) / totalSweeps) * 100))
+      });
+    }
     await runOnePass();
     const elapsed = Date.now() - startMs;
-    const done = elapsed >= durationMs || !!isCancelled?.();
+    const done = s >= totalSweeps || !!isCancelled?.();
     if (onProgress) {
       onProgress(buildSnapshot(elapsed, done), {
         pass,
+        activeSweep: s,
+        totalSweeps,
         elapsedMs: elapsed,
-        remainingSec: Math.max(0, Math.ceil((durationMs - elapsed) / 1000)),
-        progressPct: Math.min(100, Math.round((elapsed / durationMs) * 100))
+        progressPct: Math.min(100, Math.round((pass / totalSweeps) * 100))
       });
     }
     if (done) break;
 
-    // Brief ~1.2s breather between passes (keeps active Wi-Fi responsive & ticks countdown smoothly)
-    const pauseUntil = Math.min(startMs + durationMs, Date.now() + 1200);
+    // Brief 800ms breather between sweeps so active Wi-Fi clients stay snappy
+    const pauseUntil = Date.now() + 800;
     while (Date.now() < pauseUntil) {
       if (isCancelled?.()) break;
-      await new Promise((r) => setTimeout(r, 250));
-      const el2 = Date.now() - startMs;
-      if (onProgress) {
-        onProgress(null, {
-          pass,
-          elapsedMs: el2,
-          remainingSec: Math.max(0, Math.ceil((durationMs - el2) / 1000)),
-          progressPct: Math.min(100, Math.round((el2 / durationMs) * 100))
-        });
-      }
+      await new Promise((r) => setTimeout(r, 200));
     }
-    if (Date.now() - startMs >= durationMs || isCancelled?.()) break;
   }
 
   return buildSnapshot(Date.now() - startMs, true);
