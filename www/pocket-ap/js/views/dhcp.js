@@ -63,8 +63,13 @@ export const dhcpView = {
                         <td class="mono">${esc(c.ip)}</td>
                         <td class="mono">${esc(c.mac)}</td>
                         <td>
+                          ${c.network === 'guest'
+                            ? `<span class="pill warn" title="${esc(c.ssid || 'Guest network')}">Guest</span> `
+                            : c.role === 'alt'
+                              ? `<span class="pill info" title="${esc(c.ssid || 'Alt LAN SSID')}">Alt</span> `
+                              : ''}
                           ${c.isWifi
-                            ? `<span class="pill accent">${esc(c.band)}</span> ${c.signal ? `${renderSignalBars(c.signal)} <span class="mono">${c.signal} dBm</span>` : ''}`
+                            ? `<span class="pill accent" title="${esc(c.ssid || '')}">${esc(c.band)}</span> ${c.signal ? `${renderSignalBars(c.signal)} <span class="mono">${c.signal} dBm</span>` : ''}`
                             : `<span class="pill">Wired</span>`}
                         </td>
                         <td>${esc(fmtLeaseRemaining(c.expires))}</td>

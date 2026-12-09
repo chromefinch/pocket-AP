@@ -252,6 +252,10 @@ export async function fetchSnapshot() {
     else if (sec['.type'] === 'wifi-iface') uciWifiIfaces.push({ id: secName, ...sec });
   }
 
+  const isGuestWifiIface = (i) => !!(i && (String(i.id || '').startsWith('pocket_ap_guest_') || i.network === 'guest'));
+  const isAltWifiIface = (i) => !!(i && String(i.id || '').startsWith('pocket_ap_alt_'));
+  const isExtraWifiIface = (i) => isGuestWifiIface(i) || isAltWifiIface(i);
+
   // Collect live AP ifnames so we can query associated clients via hostapd / iwinfo
   const apstaIfaces = telemetry?.apsta?.interfaces ?? {};
   const liveApIfaces = [];
@@ -259,16 +263,16 @@ export async function fetchSnapshot() {
     const live = liveWireless?.[dev.id] ?? {};
     const band = normBand(dev, live);
     const apCfg =
-      uciWifiIfaces.find((i) => i.device === dev.id && (!i.mode || i.mode === 'ap')) ||
-      uciWifiIfaces.find((i) => i.device === dev.id && i.mode !== 'sta') ||
+      uciWifiIfaces.find((i) => i.device === dev.id && (!i.mode || i.mode === 'ap') && !isExtraWifiIface(i)) ||
+      uciWifiIfaces.find((i) => i.device === dev.id && i.mode !== 'sta' && !isExtraWifiIface(i)) ||
       null;
     const staCfgOnRadio =
       uciWifiIfaces.find((i) => i.device === dev.id && i.mode === 'sta') ||
       null;
 
     const liveIfaces = Array.isArray(live.interfaces) ? live.interfaces : [];
-    const liveAp = liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap' && (!apCfg || i.section === apCfg.id)) ||
-                   liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap') ||
+    const liveAp = liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap' && apCfg && i.section === apCfg.id) ||
+                   liveIfaces.find((i) => (i?.config?.mode || 'ap') === 'ap' && !String(i.section || '').startsWith('pocket_ap_guest_') && !String(i.section || '').startsWith('pocket_ap_alt_')) ||
                    null;
     const liveStaOnRadio = liveIfaces.find((i) => i?.config?.mode === 'sta') || null;
 
@@ -315,8 +319,28 @@ export async function fetchSnapshot() {
     const channelConflict = sharedApSta && !!staChannel && cfgChannel !== 'auto' && cfgChannel !== String(staChannel);
     const dfsConflict = sharedApSta && staIsDfs;
 
-    if (liveAp?.ifname && runtimeUp) {
-      liveApIfaces.push({ ifname: liveAp.ifname, band: band.label, radioId: dev.id });
+    // Track ALL active AP VIFs on this radio (Primary + Guest + Alt) for live client & SSID counts
+    const radioApCfgs = uciWifiIfaces.filter((i) => i.device === dev.id && (!i.mode || i.mode === 'ap'));
+    const activeSsidCount = radioDisabled
+      ? 0
+      : radioApCfgs.filter((i) => !isTruthy(i.disabled)).length;
+
+    for (const li of liveIfaces) {
+      if ((li?.config?.mode || 'ap') !== 'ap' || !li.ifname) continue;
+      const cfgMatch = radioApCfgs.find((c) => c.id === li.section);
+      const role = isGuestWifiIface(cfgMatch || { id: li.section, network: li.config?.network })
+        ? 'guest'
+        : isAltWifiIface(cfgMatch || { id: li.section })
+          ? 'alt'
+          : 'primary';
+      liveApIfaces.push({
+        ifname: li.ifname,
+        band: band.label,
+        radioId: dev.id,
+        role,
+        network: cfgMatch?.network || (Array.isArray(li.config?.network) ? li.config.network[0] : li.config?.network) || 'lan',
+        ssid: li.iwinfo?.ssid || li.config?.ssid || cfgMatch?.ssid || ''
+      });
     }
 
     return {
@@ -354,6 +378,7 @@ export async function fetchSnapshot() {
       wmm: apCfg?.wmm === undefined ? true : isTruthy(apCfg.wmm),
       roaming: isTruthy(apCfg?.ieee80211r),
       clientCount: 0,
+      activeSsidCount,
       sharedApSta,
       widthConflict,
       channelConflict,
@@ -371,9 +396,11 @@ export async function fetchSnapshot() {
     };
   });
 
-  // Query associated Wi-Fi stations across active AP interfaces
-  const wifiClientMap = {}; // lowercase mac -> { band, signal, ifname, radioId }
-  await Promise.all(liveApIfaces.map(async ({ ifname, band, radioId }) => {
+  // Query associated Wi-Fi stations across ALL active AP interfaces (Primary + Guest + Alt)
+  const wifiClientMap = {}; // lowercase mac -> { band, signal, ifname, radioId, role, network, ssid }
+  let guestClientCount = 0;
+  let altClientCount = 0;
+  await Promise.all(liveApIfaces.map(async ({ ifname, band, radioId, role, network, ssid }) => {
     let found = false;
     try {
       const h = await ubusCall(`hostapd.${ifname}`, 'get_clients');
@@ -386,11 +413,16 @@ export async function fetchSnapshot() {
             band,
             signal: Number(info?.signal ?? 0),
             ifname,
-            radioId
+            radioId,
+            role,
+            network,
+            ssid
           };
         }
         const r = radios.find((x) => x.id === radioId);
         if (r) r.clientCount += count;
+        if (role === 'guest') guestClientCount += count;
+        else if (role === 'alt') altClientCount += count;
       }
     } catch { /* fallback to iwinfo */ }
 
@@ -400,18 +432,76 @@ export async function fetchSnapshot() {
         const list = iw?.results ?? [];
         const r = radios.find((x) => x.id === radioId);
         if (r) r.clientCount += list.length;
+        if (role === 'guest') guestClientCount += list.length;
+        else if (role === 'alt') altClientCount += list.length;
         for (const st of list) {
           if (!st.mac) continue;
           wifiClientMap[st.mac.toLowerCase()] = {
             band,
             signal: Number(st.signal ?? 0),
             ifname,
-            radioId
+            radioId,
+            role,
+            network,
+            ssid
           };
         }
       } catch { /* ignore */ }
     }
   }));
+
+  // Normalize Guest (Isolated) & Extra / Alt LAN SSIDs
+  const guestUciIfaces = uciWifiIfaces.filter((i) => (!i.mode || i.mode === 'ap') && isGuestWifiIface(i));
+  const altUciIfaces = uciWifiIfaces.filter((i) => (!i.mode || i.mode === 'ap') && isAltWifiIface(i));
+  const guestLiveIfaces = liveApIfaces.filter((x) => x.role === 'guest');
+  const altLiveIfaces = liveApIfaces.filter((x) => x.role === 'alt');
+  const primarySsidBase = radios.find((r) => r.ssid)?.ssid || 'Pocket-AP';
+  const default5gId = radios.find((r) => r.band === '5')?.id || radios[0]?.id || 'radio1';
+  const default24Id = radios.find((r) => r.band === '24')?.id || radios[0]?.id || 'radio0';
+
+  const guestEnabledBands = guestUciIfaces
+    .filter((i) => !isTruthy(i.disabled) && !isTruthy(uciWireless[i.device]?.disabled))
+    .map((i) => i.device);
+  const guestFirst = guestUciIfaces.find((i) => !isTruthy(i.disabled)) || guestUciIfaces[0] || null;
+  const guestNetSec = uciNet.guest || null;
+  const guestIfaceDump = ifaces.find((i) => i.interface === 'guest') || null;
+  const guestSubnetIp = guestNetSec?.ipaddr || guestIfaceDump?.['ipv4-address']?.[0]?.address || '192.168.9.1';
+
+  const altEnabledBands = altUciIfaces
+    .filter((i) => !isTruthy(i.disabled) && !isTruthy(uciWireless[i.device]?.disabled))
+    .map((i) => i.device);
+  const altFirst = altUciIfaces.find((i) => !isTruthy(i.disabled)) || altUciIfaces[0] || null;
+
+  const extraSsids = {
+    guest: {
+      configured: guestUciIfaces.length > 0 || !!guestNetSec,
+      enabled: guestEnabledBands.length > 0 && !isTruthy(guestNetSec?.disabled),
+      runtimeUp: guestLiveIfaces.length > 0,
+      ssid: guestFirst?.ssid || `${primarySsidBase}-Guest`,
+      encryption: guestFirst?.encryption || 'sae-mixed',
+      key: guestFirst?.key || '',
+      bands: guestEnabledBands.length ? guestEnabledBands : (guestUciIfaces.length ? guestUciIfaces.map((i) => i.device) : [default5gId]),
+      hidden: isTruthy(guestFirst?.hidden),
+      isolate: guestFirst ? isTruthy(guestFirst.isolate) : true,
+      ip: guestSubnetIp,
+      netmask: guestNetSec?.netmask || '255.255.255.0',
+      clientCount: guestClientCount,
+      activeIfnames: guestLiveIfaces.map((x) => x.ifname)
+    },
+    alt: {
+      configured: altUciIfaces.length > 0,
+      enabled: altEnabledBands.length > 0,
+      runtimeUp: altLiveIfaces.length > 0,
+      ssid: altFirst?.ssid || `${primarySsidBase}-Alt`,
+      encryption: altFirst?.encryption || 'psk2',
+      key: altFirst?.key || '',
+      bands: altEnabledBands.length ? altEnabledBands : (altUciIfaces.length ? altUciIfaces.map((i) => i.device) : [default24Id]),
+      hidden: isTruthy(altFirst?.hidden),
+      isolate: altFirst ? isTruthy(altFirst.isolate) : false,
+      clientCount: altClientCount,
+      activeIfnames: altLiveIfaces.map((x) => x.ifname)
+    }
+  };
 
   // Repeater / Wi-Fi Client (STA) status
   const staConfigs = uciWifiIfaces.filter((i) => i.mode === 'sta');
@@ -523,7 +613,10 @@ export async function fetchSnapshot() {
       isWifi: !!wifi,
       band: wifi ? wifi.band : 'Wired',
       signal: wifi ? wifi.signal : null,
-      ifname: wifi ? wifi.ifname : 'br-lan'
+      ifname: wifi ? wifi.ifname : 'br-lan',
+      network: wifi ? wifi.network : (l.ipaddr && guestSubnetIp && l.ipaddr.split('.').slice(0, 3).join('.') === guestSubnetIp.split('.').slice(0, 3).join('.') ? 'guest' : 'lan'),
+      role: wifi ? wifi.role : 'wired',
+      ssid: wifi ? wifi.ssid : ''
     });
   }
   // Include any associated Wi-Fi stations that haven't taken a DHCP lease (static IP)
@@ -539,7 +632,10 @@ export async function fetchSnapshot() {
       isWifi: true,
       band: wifi.band,
       signal: wifi.signal,
-      ifname: wifi.ifname
+      ifname: wifi.ifname,
+      network: wifi.network || 'lan',
+      role: wifi.role || 'primary',
+      ssid: wifi.ssid || ''
     });
   }
 
@@ -674,6 +770,7 @@ export async function fetchSnapshot() {
       adguardhome: !!rcServices?.adguardhome
     },
     radios,
+    extraSsids,
     hotspotSummary: {
       anyApRuntimeUp,
       anyApConfigEnabled,
@@ -804,6 +901,16 @@ export async function fetchSnapshot() {
  * physical `wifi-device` if an enabled Wi-Fi Client (STA) is running on it,
  * and automatically aligning channel/htmode/country for AP+STA concurrency!
  */
+function radioHasOtherEnabledIfaceInUci(wUci, radioId, excludeIfaceId = '') {
+  return Object.entries(wUci || {}).some(([id, s]) =>
+    s &&
+    s['.type'] === 'wifi-iface' &&
+    s.device === radioId &&
+    id !== excludeIfaceId &&
+    !isTruthy(s.disabled)
+  );
+}
+
 export async function saveHotspotRadio(radio, form) {
   const keyErr = validateWifiKey(form.encryption, form.key);
   if (keyErr) throw new Error(keyErr);
@@ -814,10 +921,11 @@ export async function saveHotspotRadio(radio, form) {
   ]);
   const wUci = wUciRaw?.values ?? {};
   const radioHasEnabledSta = radioHasEnabledStaInUci(wUci, radio.id);
+  const radioHasOtherActiveIface = radioHasOtherEnabledIfaceInUci(wUci, radio.id, radio.ifaceId || `default_${radio.id}`);
 
   const enabled = !!form.enabled;
-  // CRITICAL: Never disable the physical radio while an enabled STA repeater is using it!
-  const devDisabled = (!enabled && !radioHasEnabledSta) ? '1' : '0';
+  // CRITICAL: Never disable the physical radio while an enabled STA, Guest AP, or Alt AP is using it!
+  const devDisabled = (!enabled && !radioHasEnabledSta && !radioHasOtherActiveIface) ? '1' : '0';
 
   let channel = form.channel || 'auto';
   let htmode = form.htmode || radio.htmode;
@@ -948,9 +1056,10 @@ export async function toggleRadioPower(radio, enable) {
   ]);
   const wUci = wUciRaw?.values ?? {};
   const radioHasEnabledSta = radioHasEnabledStaInUci(wUci, radio.id);
+  const radioHasOtherActiveIface = radioHasOtherEnabledIfaceInUci(wUci, radio.id, radio.ifaceId || `default_${radio.id}`);
 
-  // CRITICAL: Only disable wifi-device when no enabled STA is using this radio!
-  const devPatch = { disabled: (!enable && !radioHasEnabledSta) ? '1' : '0' };
+  // CRITICAL: Only disable wifi-device when no enabled STA / Guest / Alt AP is using this radio!
+  const devPatch = { disabled: (!enable && !radioHasEnabledSta && !radioHasOtherActiveIface) ? '1' : '0' };
   let adjustedChannel = null;
   let adjustedHtmode = null;
 
@@ -995,6 +1104,314 @@ export async function toggleRadioPower(radio, enable) {
     adjustedChannel,
     adjustedHtmode
   };
+}
+
+async function upsertUciSection(config, currentValues, type, name, values) {
+  if (currentValues && currentValues[name]) {
+    await uciSet(config, name, values);
+  } else {
+    await uciAdd(config, type, name, values);
+  }
+}
+
+/**
+ * Configure or toggle the Isolated Guest Network (separate `br-guest` L3 subnet,
+ * dedicated DHCP pool, strict `guest` firewall zone blocking LAN & router admin,
+ * and 1+ Wi-Fi AP VIFs `pocket_ap_guest_<radio>`).
+ */
+export async function saveGuestNetwork(radios, cfg) {
+  const enabled = !!cfg.enabled;
+  const ssid = String(cfg.ssid || '').trim();
+  const encryption = cfg.encryption || 'sae-mixed';
+  const key = encryption === 'none' ? '' : String(cfg.key || '');
+  const bands = Array.isArray(cfg.bands) ? cfg.bands.filter(Boolean) : [];
+  const ip = String(cfg.ip || '192.168.9.1').trim();
+
+  if (!ssid || ssid.length > 32) {
+    throw new Error('Guest SSID must be between 1 and 32 characters.');
+  }
+  if (enabled) {
+    const keyErr = validateWifiKey(encryption, key);
+    if (keyErr) throw new Error(keyErr);
+    if (!bands.length) {
+      throw new Error('Select at least one Wi-Fi band (2.4 GHz or 5 GHz) for the Guest network.');
+    }
+  }
+  if (!validIpv4(ip)) {
+    throw new Error('Guest Gateway IP must be a valid IPv4 address (e.g. 192.168.9.1).');
+  }
+  const ipParts = ip.split('.').map(Number);
+  if (ipParts[3] < 1 || ipParts[3] > 254) {
+    throw new Error('Guest Gateway IP host octet must be between .1 and .254.');
+  }
+
+  const [wUciRaw, netUciRaw, dhcpUciRaw, fwUciRaw, liveWireless] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    uciGet('network').catch(() => ({ values: {} })),
+    uciGet('dhcp').catch(() => ({ values: {} })),
+    uciGet('firewall').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+  const netUci = netUciRaw?.values ?? {};
+  const dhcpUci = dhcpUciRaw?.values ?? {};
+  const fwUci = fwUciRaw?.values ?? {};
+
+  const lanIp = String(netUci.lan?.ipaddr || '192.168.1.1');
+  if (lanIp.split('.').slice(0, 3).join('.') === ipParts.slice(0, 3).join('.')) {
+    throw new Error(`Guest subnet (${ipParts.slice(0, 3).join('.')}.0/24) cannot overlap with your LAN subnet (${lanIp}). Choose a different subnet like 192.168.9.1.`);
+  }
+
+  // 1. Dedicated guest bridge & static L3 interface
+  await upsertUciSection('network', netUci, 'device', 'guest_dev', {
+    name: 'br-guest',
+    type: 'bridge',
+    bridge_empty: '1'
+  });
+  await upsertUciSection('network', netUci, 'interface', 'guest', {
+    proto: 'static',
+    device: 'br-guest',
+    ipaddr: ip,
+    netmask: '255.255.255.0',
+    disabled: enabled ? '0' : '1'
+  });
+
+  // 2. Dedicated DHCP pool on br-guest (dnsmasq localservice serves DNS to br-guest natively)
+  await upsertUciSection('dhcp', dhcpUci, 'dhcp', 'guest', {
+    interface: 'guest',
+    start: '100',
+    limit: '150',
+    leasetime: '12h',
+    ignore: enabled ? '0' : '1'
+  });
+
+  // 3. Strict Guest firewall isolation (WAN internet + DHCP + DNS only; blocks LAN & router UI/SSH)
+  await upsertUciSection('firewall', fwUci, 'zone', 'guest_zone', {
+    name: 'guest',
+    network: ['guest'],
+    input: 'REJECT',
+    output: 'ACCEPT',
+    forward: 'REJECT'
+  });
+  await upsertUciSection('firewall', fwUci, 'forwarding', 'guest_wan', {
+    src: 'guest',
+    dest: 'wan',
+    enabled: enabled ? '1' : '0'
+  });
+  await upsertUciSection('firewall', fwUci, 'rule', 'guest_dhcp', {
+    name: 'Allow-Guest-DHCP',
+    src: 'guest',
+    proto: ['udp'],
+    dest_port: '67-68',
+    target: 'ACCEPT',
+    enabled: enabled ? '1' : '0'
+  });
+  await upsertUciSection('firewall', fwUci, 'rule', 'guest_dns', {
+    name: 'Allow-Guest-DNS',
+    src: 'guest',
+    proto: ['tcp', 'udp'],
+    dest_port: '53',
+    target: 'ACCEPT',
+    enabled: enabled ? '1' : '0'
+  });
+
+  // 4. Wi-Fi AP VIFs per radio
+  const syncedStaRadios = [];
+  for (const r of radios) {
+    const secId = `pocket_ap_guest_${r.id}`;
+    const wantOnBand = enabled && bands.includes(r.id);
+    const exists = !!wUci[secId];
+    if (!wantOnBand && !exists) continue;
+
+    if (wantOnBand) {
+      const devPatch = { disabled: '0' };
+      const radioHasSta = radioHasEnabledStaInUci(wUci, r.id);
+      if (!r.country || r.country === '00') {
+        const fb = resolveFallbackCountry(wUci, liveWireless);
+        if (fb) devPatch.country = fb;
+      }
+      if (radioHasSta) {
+        const staInfo = r.staOnRadio || {};
+        const supported = r.supportedHtmodes?.length
+          ? r.supportedHtmodes
+          : (liveWireless?.[r.id]?.iwinfo?.htmodes ?? []);
+        if (staInfo.channel && String(r.channel) !== String(staInfo.channel)) {
+          devPatch.channel = String(staInfo.channel);
+        }
+        if (staInfo.widthMhz) {
+          const safeHt = pickCompatibleHtmode(r.htmode, supported, r.band, staInfo.widthMhz, staInfo.channel || r.channel);
+          if (htmodeWidthMhz(r.htmode) > htmodeWidthMhz(safeHt)) {
+            devPatch.htmode = safeHt;
+          }
+        }
+        syncedStaRadios.push(r.id);
+      }
+      await uciSet('wireless', r.id, devPatch);
+    } else if (!radioHasOtherEnabledIfaceInUci(wUci, r.id, secId)) {
+      await uciSet('wireless', r.id, { disabled: '1' });
+    }
+
+    await upsertUciSection('wireless', wUci, 'wifi-iface', secId, {
+      device: r.id,
+      mode: 'ap',
+      network: 'guest',
+      disabled: wantOnBand ? '0' : '1',
+      ssid,
+      encryption,
+      key,
+      hidden: cfg.hidden ? '1' : '0',
+      isolate: cfg.isolate !== false ? '1' : '0',
+      wmm: '1'
+    });
+  }
+
+  await uciApplyRollback(95);
+
+  for (const rid of syncedStaRadios) {
+    setTimeout(() => { syncApSta(rid, { noUci: true }).catch(() => {}); }, 3500);
+  }
+
+  return { enabled, bands: enabled ? bands : [], ip, syncedStaRadios };
+}
+
+/**
+ * Completely remove the Guest Network (Wi-Fi VIFs, firewall rules/zone, DHCP pool, and bridge).
+ */
+export async function removeGuestNetwork(radios) {
+  const [wUciRaw, netUciRaw, dhcpUciRaw, fwUciRaw] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    uciGet('network').catch(() => ({ values: {} })),
+    uciGet('dhcp').catch(() => ({ values: {} })),
+    uciGet('firewall').catch(() => ({ values: {} }))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+  const netUci = netUciRaw?.values ?? {};
+  const dhcpUci = dhcpUciRaw?.values ?? {};
+  const fwUci = fwUciRaw?.values ?? {};
+
+  for (const r of radios) {
+    const secId = `pocket_ap_guest_${r.id}`;
+    if (wUci[secId]) {
+      await uciDelete('wireless', secId).catch(() => {});
+      if (!radioHasOtherEnabledIfaceInUci(wUci, r.id, secId)) {
+        await uciSet('wireless', r.id, { disabled: '1' }).catch(() => {});
+      }
+    }
+  }
+  for (const fwSec of ['guest_dns', 'guest_dhcp', 'guest_wan', 'guest_zone']) {
+    if (fwUci[fwSec]) await uciDelete('firewall', fwSec).catch(() => {});
+  }
+  if (dhcpUci.guest) await uciDelete('dhcp', 'guest').catch(() => {});
+  if (netUci.guest) await uciDelete('network', 'guest').catch(() => {});
+  if (netUci.guest_dev) await uciDelete('network', 'guest_dev').catch(() => {});
+
+  await uciApplyRollback(95);
+}
+
+/**
+ * Configure or toggle the Extra / Spare Alt SSID on the same LAN (`lan` / `br-lan`).
+ * Useful for IoT devices, legacy WPA2-only gadgets, or a spare travel SSID.
+ */
+export async function saveAltSsid(radios, cfg) {
+  const enabled = !!cfg.enabled;
+  const ssid = String(cfg.ssid || '').trim();
+  const encryption = cfg.encryption || 'psk2';
+  const key = encryption === 'none' ? '' : String(cfg.key || '');
+  const bands = Array.isArray(cfg.bands) ? cfg.bands.filter(Boolean) : [];
+
+  if (!ssid || ssid.length > 32) {
+    throw new Error('Alt SSID must be between 1 and 32 characters.');
+  }
+  if (enabled) {
+    const keyErr = validateWifiKey(encryption, key);
+    if (keyErr) throw new Error(keyErr);
+    if (!bands.length) {
+      throw new Error('Select at least one Wi-Fi band (2.4 GHz or 5 GHz) for the Extra/Alt SSID.');
+    }
+  }
+
+  const [wUciRaw, liveWireless] = await Promise.all([
+    uciGet('wireless').catch(() => ({ values: {} })),
+    ubusCall('luci-rpc', 'getWirelessDevices').catch(() => ({}))
+  ]);
+  const wUci = wUciRaw?.values ?? {};
+
+  const syncedStaRadios = [];
+  for (const r of radios) {
+    const secId = `pocket_ap_alt_${r.id}`;
+    const wantOnBand = enabled && bands.includes(r.id);
+    const exists = !!wUci[secId];
+    if (!wantOnBand && !exists) continue;
+
+    if (wantOnBand) {
+      const devPatch = { disabled: '0' };
+      const radioHasSta = radioHasEnabledStaInUci(wUci, r.id);
+      if (!r.country || r.country === '00') {
+        const fb = resolveFallbackCountry(wUci, liveWireless);
+        if (fb) devPatch.country = fb;
+      }
+      if (radioHasSta) {
+        const staInfo = r.staOnRadio || {};
+        const supported = r.supportedHtmodes?.length
+          ? r.supportedHtmodes
+          : (liveWireless?.[r.id]?.iwinfo?.htmodes ?? []);
+        if (staInfo.channel && String(r.channel) !== String(staInfo.channel)) {
+          devPatch.channel = String(staInfo.channel);
+        }
+        if (staInfo.widthMhz) {
+          const safeHt = pickCompatibleHtmode(r.htmode, supported, r.band, staInfo.widthMhz, staInfo.channel || r.channel);
+          if (htmodeWidthMhz(r.htmode) > htmodeWidthMhz(safeHt)) {
+            devPatch.htmode = safeHt;
+          }
+        }
+        syncedStaRadios.push(r.id);
+      }
+      await uciSet('wireless', r.id, devPatch);
+    } else if (!radioHasOtherEnabledIfaceInUci(wUci, r.id, secId)) {
+      await uciSet('wireless', r.id, { disabled: '1' });
+    }
+
+    await upsertUciSection('wireless', wUci, 'wifi-iface', secId, {
+      device: r.id,
+      mode: 'ap',
+      network: 'lan',
+      disabled: wantOnBand ? '0' : '1',
+      ssid,
+      encryption,
+      key,
+      hidden: cfg.hidden ? '1' : '0',
+      isolate: cfg.isolate ? '1' : '0',
+      wmm: '1'
+    });
+  }
+
+  await uciApplyRollback(95);
+
+  for (const rid of syncedStaRadios) {
+    setTimeout(() => { syncApSta(rid, { noUci: true }).catch(() => {}); }, 3500);
+  }
+
+  return { enabled, bands: enabled ? bands : [], syncedStaRadios };
+}
+
+/**
+ * Remove the Extra / Spare Alt SSID Wi-Fi VIFs from UCI.
+ */
+export async function removeAltSsid(radios) {
+  const wUciRaw = await uciGet('wireless').catch(() => ({ values: {} }));
+  const wUci = wUciRaw?.values ?? {};
+
+  for (const r of radios) {
+    const secId = `pocket_ap_alt_${r.id}`;
+    if (wUci[secId]) {
+      await uciDelete('wireless', secId).catch(() => {});
+      if (!radioHasOtherEnabledIfaceInUci(wUci, r.id, secId)) {
+        await uciSet('wireless', r.id, { disabled: '1' }).catch(() => {});
+      }
+    }
+  }
+
+  await uciApplyRollback(95);
 }
 
 /**

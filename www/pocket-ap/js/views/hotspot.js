@@ -4,7 +4,8 @@ import { esc, icon, wifiQrPayload } from '../utils/dom.js';
 import { renderQrSvg } from '../utils/qr.js';
 import {
   saveHotspotRadio, toggleRadioPower, mirrorDualBandHotspot,
-  setBridgedApMode, syncApSta, surveyRadioChannels
+  setBridgedApMode, syncApSta, surveyRadioChannels,
+  saveGuestNetwork, removeGuestNetwork, saveAltSsid, removeAltSsid
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -125,6 +126,8 @@ function htmodesForBand(band, current) {
 let activeTab = 'basic';
 let selectedRadioId = null;
 let showPassword = false;
+let showGuestPassword = false;
+let showAltPassword = false;
 
 // Per-radio 3-sweep channel utilization survey state & cache (manual trigger only)
 const SURVEY_SWEEPS = 3;
@@ -323,6 +326,26 @@ export const hotspotView = {
     const selectedStatus = statusForRadio(r);
     const showConcurrencyBanner = !!(r.staOnRadio?.enabled);
     const needsSyncBtn = !!(r.sharedApSta && (r.apState === 'desync' || r.widthConflict || r.channelConflict));
+    const extraSsids = snap.extraSsids || {
+      guest: { configured: false, enabled: false, runtimeUp: false, ssid: `${r.ssid || 'Pocket-AP'}-Guest`, encryption: 'sae-mixed', key: '', bands: [r.id], hidden: false, isolate: true, ip: '192.168.9.1', clientCount: 0, activeIfnames: [] },
+      alt: { configured: false, enabled: false, runtimeUp: false, ssid: `${r.ssid || 'Pocket-AP'}-Alt`, encryption: 'psk2', key: '', bands: [radios[0].id], hidden: false, isolate: false, clientCount: 0, activeIfnames: [] }
+    };
+    const guest = extraSsids.guest;
+    const alt = extraSsids.alt;
+    const extraActiveCount = (guest.enabled ? 1 : 0) + (alt.enabled ? 1 : 0);
+    const guestQrText = wifiQrPayload(guest.ssid || 'Guest', guest.encryption, guest.key, guest.hidden);
+    const altQrText = wifiQrPayload(alt.ssid || 'Alt', alt.encryption, alt.key, alt.hidden);
+
+    const extraBadge = (item) => {
+      if (item.runtimeUp) {
+        return { cls: 'good', text: `LIVE • ${item.clientCount} client${item.clientCount === 1 ? '' : 's'}` };
+      }
+      if (item.enabled) return { cls: 'warn', text: 'Starting / Config ON' };
+      if (item.configured) return { cls: '', text: 'Disabled' };
+      return { cls: '', text: 'Not configured' };
+    };
+    const guestSt = extraBadge(guest);
+    const altSt = extraBadge(alt);
 
     container.innerHTML = `
       <!-- Radio Overview Cards (Live Runtime vs Config Truth) -->
@@ -340,7 +363,7 @@ export const hotspotView = {
                 <div>
                   <div style="font-weight:700; font-size:1rem;">${esc(rad.ssid || '(No SSID)')}</div>
                   <div class="hint">
-                    Ch ${esc(rad.liveChannel)} • ${esc(widthLabel)}${rad.htmode ? ` (${esc(rad.htmode)})` : ''} • ${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'}
+                    Ch ${esc(rad.liveChannel)} • ${esc(widthLabel)}${rad.htmode ? ` (${esc(rad.htmode)})` : ''} • ${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'}${rad.activeSsidCount > 1 ? ` • ${rad.activeSsidCount}/3 SSIDs` : ''}
                   </div>
                   ${rad.staOnRadio?.enabled ? `
                     <div class="hint" style="color:${rad.sharedApSta ? 'var(--warn)' : 'var(--accent)'}; margin-top:2px;">
@@ -424,11 +447,186 @@ export const hotspotView = {
 
         <div class="card-body">
           <div class="tabs">
-            <button type="button" class="tab-btn ${activeTab === 'basic' ? 'active' : ''}" data-tab="basic">Basic & Security</button>
+            <button type="button" class="tab-btn ${activeTab === 'basic' ? 'active' : ''}" data-tab="basic">Basic &amp; Security</button>
             <button type="button" class="tab-btn ${activeTab === 'advanced' ? 'active' : ''}" data-tab="advanced">Advanced Radio</button>
-            <button type="button" class="tab-btn ${activeTab === 'qr' ? 'active' : ''}" data-tab="qr">QR Code & Share</button>
+            <button type="button" class="tab-btn ${activeTab === 'extra' ? 'active' : ''}" data-tab="extra">
+              Guest &amp; Extra SSIDs${extraActiveCount > 0 ? ` <span class="pill good" style="margin-left:4px; padding:1px 6px; font-size:0.68rem;">${extraActiveCount} ON</span>` : ''}
+            </button>
+            <button type="button" class="tab-btn ${activeTab === 'qr' ? 'active' : ''}" data-tab="qr">QR Code &amp; Share</button>
           </div>
 
+          ${activeTab === 'extra' ? `
+            <div class="banner info" style="margin-bottom:16px;">
+              ${icon('hotspot')}
+              <div style="flex:1;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                  <strong>Multi-SSID Capacity &amp; Airtime Budget</strong>
+                  <span class="mono" style="font-size:0.78rem;">
+                    ${radios.map((rad) => `${esc(rad.bandShort)}: <strong>${rad.activeSsidCount ?? (rad.configEnabled ? 1 : 0)}/3</strong>`).join(' · ')}
+                  </span>
+                </div>
+                <div class="hint" style="margin-top:3px;">
+                  Your Wi-Fi chip supports up to 16 APs per radio, but keeping to <strong>≤ 3 SSIDs per radio</strong> (Primary + Guest + Alt) keeps beacon overhead negligible (~1.2% on 5 GHz; 0% when disabled). Disabled SSIDs consume zero airtime.
+                </div>
+              </div>
+            </div>
+
+            <div class="grid-2" style="align-items:start;">
+              <!-- Isolated Guest Network -->
+              <form id="hs-guest-form" class="metric-card" style="padding:16px; display:flex; flex-direction:column; gap:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <div>
+                    <div style="font-weight:700; font-size:0.98rem;">Isolated Guest Network</div>
+                    <div class="hint">Separate subnet (<code>br-guest</code>), own DHCP pool, blocks LAN &amp; router UI/SSH.</div>
+                  </div>
+                  <span class="pill ${guestSt.cls}">${esc(guestSt.text)}</span>
+                </div>
+
+                <label class="switch">
+                  <input type="checkbox" name="enabled" ${guest.enabled ? 'checked' : ''}>
+                  <span class="switch-track"></span>
+                  <span><strong>Enable Isolated Guest Wi-Fi</strong></span>
+                </label>
+
+                <div class="field">
+                  <label for="hs-guest-ssid">Guest Network Name (SSID)</label>
+                  <input id="hs-guest-ssid" name="ssid" type="text" maxlength="32" value="${esc(guest.ssid)}" required>
+                </div>
+
+                <div class="form-grid">
+                  <div class="field">
+                    <label for="hs-guest-enc">Security Mode</label>
+                    <select id="hs-guest-enc" name="encryption">
+                      ${ENC_OPTIONS.map((o) => `<option value="${o.v}" ${guest.encryption === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="hs-guest-ip">Guest Gateway IP (/24)</label>
+                    <input id="hs-guest-ip" name="ip" type="text" value="${esc(guest.ip)}" placeholder="192.168.9.1" required>
+                    <div class="hint">DHCP leases .100–.249; must differ from LAN (${esc(snap.localNet.ip)}).</div>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="hs-guest-key">Guest Passphrase</label>
+                  <div class="input-row">
+                    <input id="hs-guest-key" name="key" type="${showGuestPassword ? 'text' : 'password'}" value="${esc(guest.key)}" autocomplete="off" placeholder="Minimum 8 characters (blank if Open)">
+                    <button type="button" class="btn btn-sm" id="hs-guest-toggle-pw">${showGuestPassword ? 'Hide' : 'Show'}</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label>Broadcast Bands</label>
+                  <div style="display:flex; flex-wrap:wrap; gap:12px; padding-top:4px;">
+                    ${radios.map((rad) => `
+                      <label class="check-row">
+                        <input type="checkbox" name="bands" value="${esc(rad.id)}" ${guest.bands.includes(rad.id) ? 'checked' : ''}>
+                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
+                      </label>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                  <label class="check-row"><input type="checkbox" name="isolate" ${guest.isolate ? 'checked' : ''}> AP Client Isolation (prevent guests from seeing each other)</label>
+                  <label class="check-row"><input type="checkbox" name="hidden" ${guest.hidden ? 'checked' : ''}> Hide Guest SSID from broadcast</label>
+                </div>
+
+                ${guest.enabled ? `
+                  <div style="display:flex; align-items:center; gap:12px; padding:10px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm);">
+                    <div class="qr-box" style="padding:6px; flex-shrink:0;">${renderQrSvg(guestQrText, 108)}</div>
+                    <div style="font-size:0.8rem;">
+                      <div style="font-weight:700; margin-bottom:2px;">Scan to Join ${esc(guest.ssid)}</div>
+                      <div class="hint">Subnet: <code>${esc(guest.ip)}/24</code></div>
+                      <div class="hint">DNS &amp; AdGuard: Allowed · LAN &amp; Admin: Blocked</div>
+                      ${guest.activeIfnames?.length ? `<div class="hint mono">Live: ${esc(guest.activeIfnames.join(', '))}</div>` : ''}
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div style="margin-top:auto; padding-top:10px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  ${guest.configured
+                    ? `<button type="button" class="btn btn-sm btn-danger" id="hs-guest-remove">Remove Guest</button>`
+                    : `<span class="hint">Firewall &amp; DHCP auto-created</span>`}
+                  <button type="submit" class="btn btn-primary btn-sm" id="hs-guest-save">Save &amp; Apply Guest</button>
+                </div>
+              </form>
+
+              <!-- Extra / Spare Alt LAN SSID -->
+              <form id="hs-alt-form" class="metric-card" style="padding:16px; display:flex; flex-direction:column; gap:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  <div>
+                    <div style="font-weight:700; font-size:0.98rem;">Extra / Alt LAN SSID</div>
+                    <div class="hint">Same LAN (<code>${esc(snap.localNet.ip)}</code>) — great for WPA2-only / IoT gear or a spare band.</div>
+                  </div>
+                  <span class="pill ${altSt.cls}">${esc(altSt.text)}</span>
+                </div>
+
+                <label class="switch">
+                  <input type="checkbox" name="enabled" ${alt.enabled ? 'checked' : ''}>
+                  <span class="switch-track"></span>
+                  <span><strong>Enable Extra / Alt LAN Wi-Fi</strong></span>
+                </label>
+
+                <div class="field">
+                  <label for="hs-alt-ssid">Alt Network Name (SSID)</label>
+                  <input id="hs-alt-ssid" name="ssid" type="text" maxlength="32" value="${esc(alt.ssid)}" required>
+                </div>
+
+                <div class="field">
+                  <label for="hs-alt-enc">Security Mode</label>
+                  <select id="hs-alt-enc" name="encryption">
+                    ${ENC_OPTIONS.map((o) => `<option value="${o.v}" ${alt.encryption === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                  </select>
+                  <div class="hint">WPA2-Personal (PSK) maximizes compatibility with older IoT &amp; travel gadgets.</div>
+                </div>
+
+                <div class="field">
+                  <label for="hs-alt-key">Alt Passphrase</label>
+                  <div class="input-row">
+                    <input id="hs-alt-key" name="key" type="${showAltPassword ? 'text' : 'password'}" value="${esc(alt.key)}" autocomplete="off" placeholder="Minimum 8 characters (blank if Open)">
+                    <button type="button" class="btn btn-sm" id="hs-alt-toggle-pw">${showAltPassword ? 'Hide' : 'Show'}</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label>Broadcast Bands</label>
+                  <div style="display:flex; flex-wrap:wrap; gap:12px; padding-top:4px;">
+                    ${radios.map((rad) => `
+                      <label class="check-row">
+                        <input type="checkbox" name="bands" value="${esc(rad.id)}" ${alt.bands.includes(rad.id) ? 'checked' : ''}>
+                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
+                      </label>
+                    `).join('')}
+                  </div>
+                </div>
+
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                  <label class="check-row"><input type="checkbox" name="isolate" ${alt.isolate ? 'checked' : ''}> AP Client Isolation (block wireless peer-to-peer on this SSID)</label>
+                  <label class="check-row"><input type="checkbox" name="hidden" ${alt.hidden ? 'checked' : ''}> Hide Alt SSID from broadcast</label>
+                </div>
+
+                ${alt.enabled ? `
+                  <div style="display:flex; align-items:center; gap:12px; padding:10px; background:var(--surface); border:1px solid var(--border); border-radius:var(--radius-sm);">
+                    <div class="qr-box" style="padding:6px; flex-shrink:0;">${renderQrSvg(altQrText, 108)}</div>
+                    <div style="font-size:0.8rem;">
+                      <div style="font-weight:700; margin-bottom:2px;">Scan to Join ${esc(alt.ssid)}</div>
+                      <div class="hint">Network: Main LAN (<code>br-lan</code>)</div>
+                      <div class="hint">Shares LAN DHCP, mDNS, &amp; local devices</div>
+                      ${alt.activeIfnames?.length ? `<div class="hint mono">Live: ${esc(alt.activeIfnames.join(', '))}</div>` : ''}
+                    </div>
+                  </div>
+                ` : ''}
+
+                <div style="margin-top:auto; padding-top:10px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                  ${alt.configured
+                    ? `<button type="button" class="btn btn-sm btn-danger" id="hs-alt-remove">Remove Alt SSID</button>`
+                    : `<span class="hint">Bridged onto main LAN</span>`}
+                  <button type="submit" class="btn btn-primary btn-sm" id="hs-alt-save">Save &amp; Apply Alt SSID</button>
+                </div>
+              </form>
+            </div>
+          ` : `
           <form id="hotspot-form">
             <div style="display:${activeTab === 'basic' ? 'block' : 'none'}">
               <div class="field" style="margin-bottom:16px;">
@@ -589,6 +787,7 @@ export const hotspotView = {
               </div>
             ` : ''}
           </form>
+          `}
         </div>
       </div>
     `;
@@ -673,6 +872,115 @@ export const hotspotView = {
       const btn = container.querySelector('#hs-toggle-pw');
       if (input) input.type = showPassword ? 'text' : 'password';
       if (btn) btn.textContent = showPassword ? 'Hide' : 'Show';
+    });
+
+    container.querySelector('#hs-guest-toggle-pw')?.addEventListener('click', () => {
+      showGuestPassword = !showGuestPassword;
+      const input = container.querySelector('#hs-guest-key');
+      const btn = container.querySelector('#hs-guest-toggle-pw');
+      if (input) input.type = showGuestPassword ? 'text' : 'password';
+      if (btn) btn.textContent = showGuestPassword ? 'Hide' : 'Show';
+    });
+
+    container.querySelector('#hs-alt-toggle-pw')?.addEventListener('click', () => {
+      showAltPassword = !showAltPassword;
+      const input = container.querySelector('#hs-alt-key');
+      const btn = container.querySelector('#hs-alt-toggle-pw');
+      if (input) input.type = showAltPassword ? 'text' : 'password';
+      if (btn) btn.textContent = showAltPassword ? 'Hide' : 'Show';
+    });
+
+    // Guest Network Save & Remove
+    container.querySelector('#hs-guest-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.currentTarget;
+      const btn = container.querySelector('#hs-guest-save');
+      btn.disabled = true;
+      btn.textContent = 'Applying…';
+      try {
+        const bands = [...f.querySelectorAll('input[name="bands"]:checked')].map((el) => el.value);
+        const res = await saveGuestNetwork(radios, {
+          enabled: f.enabled.checked,
+          ssid: f.ssid.value,
+          encryption: f.encryption.value,
+          key: f.key.value,
+          ip: f.ip.value,
+          bands,
+          isolate: f.isolate.checked,
+          hidden: f.hidden.checked
+        });
+        openRollback(
+          res.enabled ? `Enable Isolated Guest Network (${f.ssid.value.trim()})` : 'Disable Isolated Guest Network',
+          90
+        );
+        setTimeout(refresh, 2400);
+      } catch (err) {
+        pushToast(err.message || 'Failed to save Guest network.', 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Save & Apply Guest';
+      }
+    });
+
+    container.querySelector('#hs-guest-remove')?.addEventListener('click', async (e) => {
+      if (!confirm('Remove the Guest Wi-Fi SSID, br-guest subnet, DHCP pool, and Guest firewall rules?')) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Removing…';
+      try {
+        await removeGuestNetwork(radios);
+        openRollback('Remove Isolated Guest Network', 90);
+        setTimeout(refresh, 2400);
+      } catch (err) {
+        pushToast(err.message || 'Failed to remove Guest network.', 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Remove Guest';
+      }
+    });
+
+    // Extra / Alt LAN SSID Save & Remove
+    container.querySelector('#hs-alt-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = e.currentTarget;
+      const btn = container.querySelector('#hs-alt-save');
+      btn.disabled = true;
+      btn.textContent = 'Applying…';
+      try {
+        const bands = [...f.querySelectorAll('input[name="bands"]:checked')].map((el) => el.value);
+        const res = await saveAltSsid(radios, {
+          enabled: f.enabled.checked,
+          ssid: f.ssid.value,
+          encryption: f.encryption.value,
+          key: f.key.value,
+          bands,
+          isolate: f.isolate.checked,
+          hidden: f.hidden.checked
+        });
+        openRollback(
+          res.enabled ? `Enable Alt LAN SSID (${f.ssid.value.trim()})` : 'Disable Alt LAN SSID',
+          90
+        );
+        setTimeout(refresh, 2400);
+      } catch (err) {
+        pushToast(err.message || 'Failed to save Alt SSID.', 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Save & Apply Alt SSID';
+      }
+    });
+
+    container.querySelector('#hs-alt-remove')?.addEventListener('click', async (e) => {
+      if (!confirm('Remove the Extra / Alt LAN SSID?')) return;
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'Removing…';
+      try {
+        await removeAltSsid(radios);
+        openRollback('Remove Extra / Alt LAN SSID', 90);
+        setTimeout(refresh, 2400);
+      } catch (err) {
+        pushToast(err.message || 'Failed to remove Alt SSID.', 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Remove Alt SSID';
+      }
     });
 
     // Bridged AP toggle & Dual-Band Mirror

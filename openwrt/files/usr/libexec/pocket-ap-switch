@@ -87,10 +87,16 @@ do_wifi() {
 		DIS="1"
 	fi
 
-	# Toggle all AP wifi-iface sections (leave STA repeater interfaces untouched)
+	# Toggle AP wifi-iface sections (leave STA repeater interfaces untouched;
+	# when turning ON, do not force-enable disabled Guest or Alt SSIDs)
 	for sec in $(uci -q show wireless | sed -nE 's/^wireless\.([^.=]+)=wifi-iface$/\1/p'); do
 		MODE="$(uci -q get "wireless.${sec}.mode" || echo 'ap')"
 		if [ "$MODE" = "ap" ]; then
+			if [ "$WANT" = "on" ]; then
+				case "$sec" in
+					pocket_ap_guest_*|pocket_ap_alt_*) continue ;;
+				esac
+			fi
 			uci -q set "wireless.${sec}.disabled=$DIS"
 		fi
 	done
