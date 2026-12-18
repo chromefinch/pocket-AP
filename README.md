@@ -23,23 +23,29 @@ Pocket-AP runs alongside LuCI at `http://<router-ip>/pocket-ap/` without modifyi
 - **Client Survey & Telemetry**: Passive Open/OWE client survey, RF stats (SNR, airtime, TX retries), top destination/app bandwidth breakdown, and a self-hosted local OpenSpeedTest (`/speedtest/`) for testing Wi-Fi / LAN throughput directly to the router.
 - **System & LuCI Bridge**: CPU/RAM/thermal telemetry, GL-MT3000 hardware side-switch actions, DHCP/static leases, network diagnostics, and a quick switch between Pocket-AP and LuCI.
 
-## Device Support
+## Device Support & Tiered Install
 
 > **Note:** Pocket-AP has been tested on the **GL.iNet GL-MT3000 (Beryl AX)**, **Netgear R6220 (AC1200)**, and **Raspberry Pi 5** (with MediaTek MT7922 PCIe Wi-Fi 6E, MT7612U USB 3.0 Wi-Fi, and USB Gigabit NIC WAN) running upstream OpenWrt `25.12.x`. Everything else below is untested and listed based on shared OpenWrt/platform compatibility.
 
-Because Pocket-AP is architecture-independent (`ucode`, `ubus`, `firewall4`, vanilla JS), it should run on most routers running **upstream OpenWrt 23.05 / 24.10 / 25.12+**. The core web UI and `rpcd` plugin take <1 MB (and OpenSpeedTest auto-scales its RAM payload from 4–30 MiB based on available memory). For AdGuard Home in addition to the core stack, **≥256 MB RAM and ≥50 MB free flash** are recommended (`deploy.sh` automatically skips AdGuard Home on smaller flash/RAM routers and enforces a strict 8 MB free-flash safety floor for optional driver installs).
+Because Pocket-AP is architecture-independent (`ucode`, `ubus`, `firewall4`, vanilla JS), it runs on most routers running **upstream OpenWrt 23.05 / 24.10 / 25.12+**. `deploy.sh` probes RAM, free overlay flash, and USB/GPIO hardware up front and automatically selects a safe install tier—prioritizing practical travel-router functionality first and gating memory/flash-heavy add-ons so compact hardware cannot crash or run out of flash:
 
-| Device | Target / Platform | Status | Notes |
+| Tier | Hardware Threshold | What Gets Installed | Skipped Add-ons (Hardware Note) |
 | :--- | :--- | :--- | :--- |
-| **GL.iNet GL-MT3000 (Beryl AX)** | `mediatek/filogic` (`mt76`) | **Tested** | Primary dev hardware (OpenWrt 25.12.6); full support including `BTN_0` side switch, HE160, AdGuard Home & 30 MiB OpenSpeedTest |
-| **Netgear R6220 (AC1200)** | `ramips/mt7621` (`mt7603e`/`mt76x2e`) | **Tested** | OpenWrt 25.12.6 (128 MB RAM / 16 MB overlay); full UI, Wi-Fi 5 (VHT80/HT40), Guest & Alt SSIDs, 8 MiB OpenSpeedTest; AdGuard Home auto-skipped for flash/RAM |
-| **Raspberry Pi 5** | `bcm27xx/bcm2712` | **Tested** | OpenWrt 25.12.5 (4 GB RAM); full stack (AdGuard Home, 30 MiB OpenSpeedTest, WireGuard, USB tethering), plug-and-play USB Ethernet NIC WAN (`r8152`/ASIX), PCIe Wi-Fi 6E (`mt7921e`/MT7922 + 6 GHz unlock), and USB Wi-Fi (`mt76x2u`/MT7612U) |
-| **Cudy TR3000** | `mediatek/filogic` (`mt76`) | Likely (untested) | Nearly identical MT7981B + Wi-Fi 6 hardware to the GL-MT3000 |
-| **GL.iNet GL-MT6000 (Flint 2)** | `mediatek/filogic` (`mt76`) | Likely (untested) | Same Filogic/`mt76` stack with extra RAM/flash |
-| **OpenWrt One / Banana Pi BPI-R3 Mini** | `mediatek/filogic` (`mt76`) | Likely (untested) | Same Filogic/`mt76` stack |
-| **GL.iNet GL-A1300 (Slate Plus) / GL-AXT1800** | `ipq40xx` / `qualcommax` | Likely (untested) | Requires upstream OpenWrt 23.05+ (not stock GL.iNet 21.02/`iptables` firmware) |
-| **GL.iNet GL-MT1300 (Beryl) / GL-AR750S** | `ramips` / `ath79` | Partial (untested) | Core UI should work; tight RAM/flash for AdGuard Home & OpenSpeedTest payload |
-| **Raspberry Pi 4 / x86_64 (OpenWrt)** | `bcm27xx` / `x86` | Likely (untested) | Full networking/VPN/tethering/AdGuard/SpeedTest + auto USB-NIC WAN; Wi-Fi features depend on Wi-Fi adapter driver |
+| **Tier 1 — Core** (`core`) | `<220 MB RAM` or `<16 MB free flash` (min 2 MB free) | Practical core UI + `rpcd`, Hotspot/Guest/Alt SSID, Repeater, MAC/TTL, Captive Portal + Auto-Login, DHCP/Diagnostics, LuCI Bridge (+ WireGuard if ≥6 MB free, USB tether if ≥8 MB free, plugged-in USB Wi-Fi match if ≥10 MB free) | **OpenSpeedTest** (omitted on <220 MB RAM—6 parallel streams + tmpfs payload can OOM-crash 128 MB routers like the Netgear R6220), **AdGuard Home**, **Top-5 USB Wi-Fi bundle** |
+| **Tier 2 — Standard** (`standard`) | `≥220 MB RAM` & `16–49 MB free flash` | Everything in Tier 1 + WireGuard + USB Tethering + RAM-scaled **OpenSpeedTest** (12–30 MiB) + **Top-5 USB Wi-Fi bundle** (if ≥26 MB free, 8 MB safety floor) | **AdGuard Home** (requires ≥50 MB free flash) |
+| **Tier 3 — Full** (`full`) | `≥220 MB RAM` & `≥50 MB free flash` | Everything in Tier 2 + **AdGuard Home** (DoH & blocklists with RAM-scaled `GOMEMLIMIT`) | None (hardware-specific features like `BTN_0` slide switch and 6 GHz unlock activate only on matching hardware) |
+
+| Device | Target / Platform | Tier / Status | Notes |
+| :--- | :--- | :--- | :--- |
+| **GL.iNet GL-MT3000 (Beryl AX)** | `mediatek/filogic` (`mt76`) | **Tier 3 — Tested** | Primary dev hardware (OpenWrt 25.12.6, 512 MB RAM); full support including `BTN_0` side switch, HE160, AdGuard Home & 30 MiB OpenSpeedTest |
+| **Netgear R6220 (AC1200)** | `ramips/mt7621` (`mt7603e`/`mt76x2e`) | **Tier 1 — Tested** | OpenWrt 25.12.6 (128 MB RAM / 16 MB overlay); full core UI, Wi-Fi 5 (VHT80/HT40), Guest & Alt SSIDs; **hardware limitation:** OpenSpeedTest & AdGuard Home auto-omitted (128 MB RAM cannot safely sustain OpenSpeedTest's parallel streams) |
+| **Raspberry Pi 5** | `bcm27xx/bcm2712` | **Tier 3 — Tested** | OpenWrt 25.12.5 (4 GB RAM); full stack (AdGuard Home, 30 MiB OpenSpeedTest, WireGuard, USB tethering), plug-and-play USB Ethernet NIC WAN (`r8152`/ASIX), PCIe Wi-Fi 6E (`mt7921e`/MT7922 + 6 GHz unlock), and USB Wi-Fi (`mt76x2u`/MT7612U) |
+| **Cudy TR3000** | `mediatek/filogic` (`mt76`) | Tier 3 — Likely (untested) | Nearly identical MT7981B + Wi-Fi 6 hardware to the GL-MT3000 (256 MB RAM → 12 MiB SpeedTest / 80 MiB AdGuard limit) |
+| **GL.iNet GL-MT6000 (Flint 2)** | `mediatek/filogic` (`mt76`) | Tier 3 — Likely (untested) | Same Filogic/`mt76` stack with 1 GB RAM & 8 GB eMMC |
+| **OpenWrt One / Banana Pi BPI-R3 Mini** | `mediatek/filogic` (`mt76`) | Tier 3 — Likely (untested) | Same Filogic/`mt76` stack with ample RAM/flash |
+| **GL.iNet GL-A1300 (Slate Plus) / GL-AXT1800** | `ipq40xx` / `qualcommax` | Tier 2/3 — Likely (untested) | Requires upstream OpenWrt 23.05+ (not stock GL.iNet 21.02/`iptables` firmware) |
+| **GL.iNet GL-MT1300 (Beryl) / GL-AR750S** | `ramips` / `ath79` | Tier 1 — Likely (untested) | 128–256 MB RAM / compact flash; Tier 1 Core installs practical travel features safely while skipping heavy add-ons |
+| **Raspberry Pi 4 / x86_64 (OpenWrt)** | `bcm27xx` / `x86` | Tier 3 — Likely (untested) | Full networking/VPN/tethering/AdGuard/SpeedTest + auto USB-NIC WAN; Wi-Fi features depend on Wi-Fi adapter driver |
 
 *Hardware-specific notes: the physical side-switch handler (`BTN_0`) is specific to the GL-MT3000. On Raspberry Pi 5 with MediaTek PCIe Wi-Fi (`mt7921e`/MT7922), add `dtparam=pciex1`, `dtoverlay=pcie-32bit-dma-pi5`, and `dtoverlay=pciex1-compat-pi5,no-mip` in `/boot/config.txt` plus `coherent_pool=8M` in `/boot/cmdline.txt`. The dashboard auto-selects matching CAD-style vector illustrations by OpenWrt `board_name` for the GL-MT3000, GL-AXT1800, GL-MT6000, GL-MT2500 (Brume 2), GL-A1300/AR750S/MT1300, Cudy TR3000, Netgear R6220 (AC1200), OpenWrt One, Banana Pi, Raspberry Pi 5 (PCIe/USB-NIC build), and Raspberry Pi (falling back to a generic isometric router graphic for other boards). Stock GL.iNet vendor firmware based on older OpenWrt/`iptables` is not supported.*
 
@@ -47,7 +53,14 @@ Because Pocket-AP is architecture-independent (`ucode`, `ubus`, `firewall4`, van
 
 ### Deploy to an OpenWrt router
 ```bash
+# Auto-detect hardware tier (Core / Standard / Full) and deploy safely
 bash ./scripts/deploy.sh 192.168.1.1 root
+
+# Optional: inspect detected hardware & tier plan without changing anything
+bash ./scripts/deploy.sh --dry-run 192.168.1.1 root
+
+# Optional: force a lightweight Tier 1 (Core) install on any device
+bash ./scripts/deploy.sh --tier=core 192.168.1.1 root
 ```
 Then open `http://192.168.1.1/pocket-ap/` and sign in with your OpenWrt `root` credentials.
 

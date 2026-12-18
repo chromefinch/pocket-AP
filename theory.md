@@ -38,7 +38,7 @@ pocket-ap/
 │   ├── Makefile                                     # OpenWrt buildroot package definition (PKGARCH:=all)
 │   └── files/
 │       ├── usr/share/rpcd/acl.d/pocket-ap.json      # Scoped rpcd ACL for ubus/uci/pocket-ap
-│       ├── usr/share/rpcd/ucode/pocket-ap           # Native ucode rpcd backend plugin (ubus object: pocket-ap v0.2.9)
+│       ├── usr/share/rpcd/ucode/pocket-ap           # Native ucode rpcd backend plugin (ubus object: pocket-ap v0.2.10)
 │       ├── usr/libexec/pocket-ap-adguard            # Turnkey AdGuard Home configurator (RAM-scaled GOMEMLIMIT, DoH + dnsmasq)
 │       ├── usr/libexec/pocket-ap-apsta              # Same-radio AP+STA channel/width alignment & hostapd recovery
 │       ├── usr/libexec/pocket-ap-client-survey      # Passive 802.11 Open/OWE client survey worker (ucode + AF_PACKET)
@@ -49,7 +49,7 @@ pocket-ap/
 │       ├── usr/libexec/pocket-ap-tether             # Plug-and-play iOS/Android USB tethering attach/detach helper
 │       ├── usr/libexec/pocket-ap-ttl                # Outbound IPv4 TTL / IPv6 Hop-Limit nftables (fw4) helper
 │       ├── www/cgi-bin/ost-upload                   # Zero-copy streaming upload sink for local OpenSpeedTest
-│       ├── etc/init.d/pocket-ap-speedtest           # Boots RAM-scaled (4–30 MiB) download payload for OpenSpeedTest
+│       ├── etc/init.d/pocket-ap-speedtest           # Boots RAM-scaled (12–30 MiB) OpenSpeedTest payload (hard <220 MB RAM OOM guard)
 │       ├── etc/init.d/pocket-ap-portal-keepalive    # Lightweight procd 24h hotel session keep-alive watcher
 │       ├── etc/init.d/pocket-ap-regdb               # Boot persistence hook for opt-in 6 GHz NO-IR unlock (START=19)
 │       ├── etc/rc.button/BTN_0                      # OpenWrt procd button trigger for side toggle switch (gpio-512)
@@ -112,8 +112,8 @@ pocket-ap/
 
 ### 3.1 Router-Side Backend (`openwrt/files/usr/share/rpcd/` & `usr/libexec/`)
 - **Goal**: Fill the gaps that stock `luci-rpc` does not expose over ubus, while staying tiny, secure, non-blocking, and read-safe.
-- **`ucode/pocket-ap`** (v0.2.9) registers the `pocket-ap` ubus object with methods:
-  - `telemetry`: CPU jiffies (`/proc/stat`), CPU °C (`/sys/class/thermal/`), installed capabilities, WireGuard dump, Tailscale status, landing mode, portal status, `portal_autologin` status, hardware side switch state, AP+STA status, `phy_caps` (`NL80211_CMD_GET_WIPHY` per-phy bands, `supports_6g`, `band6_no_ir`, `max_ap`), `regdb_6g` status, `ttl` config, `tether` status, and `client_survey_running` flag.
+- **`ucode/pocket-ap`** (v0.2.10) registers the `pocket-ap` ubus object with methods:
+  - `telemetry`: CPU jiffies (`/proc/stat`), CPU °C (`/sys/class/thermal/`), installed capabilities (including `speedtest` & `speedtest_payload_mb`), `install_tier` (`/etc/pocket-ap/install-tier.json` hardware tier & skipped-add-on notes), WireGuard dump, Tailscale status, landing mode, portal status, `portal_autologin` status, hardware side switch state, AP+STA status, `phy_caps` (`NL80211_CMD_GET_WIPHY` per-phy bands, `supports_6g`, `band6_no_ir`, `max_ap`), `regdb_6g` status, `ttl` config, `tether` status, and `client_survey_running` flag.
   - `regdb_6g_status` / `regdb_6g_set`: Interfaces with `/usr/libexec/pocket-ap-regdb` (`ucode` binary `RGDB` v20 parser/patcher) to safely back up `/lib/firmware/regulatory.db` to `/etc/pocket-ap/regulatory.db.orig`, clear **only** `FWDB_FLAG_NO_IR` (`0x08`) on 6 GHz (`>= 5925 MHz`) rules while preserving `NO-OUTDOOR` and stock EIRP limits, reload the kernel regdb live (`iw reg reload`), and persist across reboots/regdb updates via `/etc/init.d/pocket-ap-regdb` (strictly opt-in, off by default).
   - `ttl_get` / `ttl_set`: Persists `/etc/pocket-ap/ttl.json` (`wwan_ttl`, `tether_ttl`) and applies/cleans up `/etc/nftables.d/95-pocket-ap-ttl.nft` via `/usr/libexec/pocket-ap-ttl` inside `table inet fw4` (`chain pocket_ap_ttl_post`, `postrouting priority mangle`, rewriting both IPv4 `ip ttl set` and IPv6 `ip6 hoplimit set`).
   - `tether_status` / `tether_control`: Inspects loaded USB networking kernel drivers (`ipheth`, `rndis_host`, `cdc_ncm`, `cdc_ether`), `usbmuxd` daemon state, USB devices in `/sys/bus/usb/devices`, and netdev driver symlinks (`fs.readlink`) to detect iOS *"Trust"* / Android *"USB Tethering"* states and invoke `/usr/libexec/pocket-ap-tether` (`attach`, `detach`, `enable`, `disable`, `restart_usbmuxd`).
@@ -173,17 +173,19 @@ Each view exports `{ id, title, render(container, state, ctx), onUpdate?(contain
 
 - **Tested Reference Hardware**:
   1. **GL.iNet GL-MT3000 (Beryl AX)** — `mediatek/filogic` (`aarch64_cortex-a53`, `mt7915e`), 512 MB RAM, ~200 MB free UBI overlay, 2.5G WAN (`eth0`) + 1G LAN (`eth1`) + USB 3.0 + `BTN_0` side switch. OpenWrt `25.12.6`.
-  2. **Netgear R6220 (AC1200)** — `ramips/mt7621` (`mt7603e`/`mt76x2e`), 128 MB RAM, ~16 MB free overlay (tests compact-flash/low-RAM behavior: AdGuard Home skipped, 8 MiB OpenSpeedTest payload, Wi-Fi 5 `VHT80`/`HT40`). OpenWrt `25.12.6`.
+  2. **Netgear R6220 (AC1200)** — `ramips/mt7621` (`mt7603e`/`mt76x2e`), 128 MB RAM, ~16 MB free overlay (**Tier 1 Core**: practical UI, Wi-Fi 5 `VHT80`/`HT40`, Guest/Alt SSIDs; OpenSpeedTest and AdGuard Home auto-omitted because 128 MB RAM OOM-crashes under OpenSpeedTest's 6 parallel CGI streams). OpenWrt `25.12.6`.
   3. **Raspberry Pi 5** — `bcm27xx/bcm2712`, 4 GB RAM, MediaTek MT7922 PCIe Wi-Fi 6E (`kmod-mt7921e` + `kmod-mt7922-firmware`, requires `dtparam=pciex1`, `dtoverlay=pcie-32bit-dma-pi5`, `dtoverlay=pciex1-compat-pi5,no-mip`, `coherent_pool=8M`), MediaTek MT7612U USB 3.0 Wi-Fi (`kmod-mt76x2u`), built-in `brcmfmac`, and plug-and-play USB Gigabit Ethernet NIC WAN (`r8152`). OpenWrt `25.12.5`.
 - **OS**: Upstream OpenWrt `25.12.x` (Linux 6.12, `apk` package manager, `uhttpd` + `rpcd` + `ucode` + `firewall4`/nftables), backwards-compatible with `23.05`/`24.10` (`opkg`).
 - **Verified Platform Invariants (DO NOT VIOLATE)**:
   1. **NEVER touch disk partitioning, `extroot`, `fstab`, `sysupgrade`, or bootloaders**:
      - Pocket-AP is strictly a userspace web UI + `rpcd` + hotplug/init suite. Never add `parted`, `fdisk`, `mkfs`, `block-mount` `extroot`, or bootloader writes to `deploy.sh` or any helper. Modifying live MBR/eMMC partition tables on `PARTUUID`-booted targets (like `mvebu` eMMC images) or copying live `overlayfs` mounts with BusyBox `tar` (which strips `trusted.overlay.*` xattrs) can render a router unbootable.
-  2. **Flash & RAM safety floors are mandatory (`deploy.sh`, `pocket-ap-adguard`, `pocket-ap-speedtest`, `pocket-ap-regdb`)**:
-     - Never install optional packages in a loop without re-checking `free_flash_kb` (`df -Pk /`) before **every single package**. `deploy.sh` enforces a strict **8 MB free-flash safety floor** (≥26 MB free for the Top 5 USB Wi-Fi driver bundle, ≥10 MB for a single hardware-matched USB Wi-Fi driver, ≥50 MB free + ≥220 MB RAM for AdGuard Home).
+  2. **Hardware-Tiered Install & Flash/RAM Safety Floors (`deploy.sh`, `pocket-ap-adguard`, `pocket-ap-speedtest`, `pocket-ap-regdb`)**:
+     - `deploy.sh` runs a read-only pre-flight probe (verifies upstream OpenWrt `uci`/`ubus`, `rw` rootfs, no active `sysupgrade`, and ≥2 MB free flash) and selects **Tier 1 (`core`, <220 MB RAM or <16 MB free flash)**, **Tier 2 (`standard`, ≥220 MB RAM & 16–49 MB free)**, or **Tier 3 (`full`, ≥220 MB RAM & ≥50 MB free)** — supporting `--dry-run` and `--tier=` overrides and persisting `/etc/pocket-ap/install-tier.json` for UI hardware limitation banners.
+     - Practical travel-router core features install first; heavy add-ons (OpenSpeedTest, AdGuard Home, Top-5 USB Wi-Fi bundle) are gated by RAM and flash. Never install optional packages in a loop without re-checking `free_flash_kb` (`df -Pk /`) before **every single package** (8 MB free-flash safety floor for USB Wi-Fi drivers; ≥26 MB for Top-5 bundle; ≥10 MB for a single plugged-in match; ≥50 MB + ≥220 MB RAM for AdGuard Home).
+     - `pocket-ap-speedtest` enforces a hard `<220 MB RAM` OOM refusal guard even if invoked manually (12 MiB payload + `max_requests=8` on 256 MB RAM; 30 MiB + `max_requests=12` on ≥320 MB RAM; never exceeding half of `/tmp` via POSIX `df -Pk /tmp`). On Tier 1 deploys, `deploy.sh` actively removes any stale `/www/speedtest`, `/www/cgi-bin/ost-upload`, and `/etc/init.d/pocket-ap-speedtest`.
      - `pocket-ap-adguard` scales `GOMEMLIMIT` (in **bytes!**) to total RAM (`≥450 MB` → 128 MiB, `≥220 MB` → 80 MiB, `<220 MB` → 48 MiB), keeps `work_dir` on persistent `/etc/adguardhome/work`, includes plaintext NTP bootstrap upstreams (`[/pool.ntp.org/]1.1.1.1` / `9.9.9.9`), and skips filter downloads when `<6 MB` flash remains.
-     - `pocket-ap-speedtest` scales its `/tmp` RAM payload from 4–30 MiB (never exceeding half of `/tmp` free space via POSIX `df -Pk /tmp`).
      - `pocket-ap-regdb` verifies full byte-count writes before atomic `rename()` over `/lib/firmware/regulatory.db` so `ENOSPC` can never truncate firmware files.
+     - `deploy.sh` runs `ucode -c` on `ucode/pocket-ap` and `jsonfilter` on `pocket-ap.json` before restarting `rpcd`, installs `/etc/rc.button/BTN_0` only on boards exposing a `|mode` GPIO slide switch, and checks `uci get network.lan.proto` before committing `network`.
   3. **Hotplug & Dropbear multi-device guards**:
      - `94-pocket-ap-usb-wan` and `deploy.sh` may ONLY auto-bind a USB Ethernet NIC to `network.wan` when `network.wan` does not exist yet, is already tagged `pocket_ap_usb_wan='1'`, or already uses a USB NIC driver — and must NEVER hijack any interface enslaved to a bridge (`br-lan`) or referenced in LAN UCI ports.
      - `deploy.sh` streams step 3 over `rssh 'sh -s' <<'REMOTE_EOF'` instead of a single command-line argv string, avoiding Dropbear's remote command-length limit (`exit 255`).

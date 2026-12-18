@@ -135,12 +135,17 @@ function hasBinary(paths) {
 
 function detectCapabilities() {
 	let pm = detectPkgManager();
+	let stInstalled = !!access('/www/speedtest/index.html') && !!access('/www/cgi-bin/ost-upload');
+	let stStat = stInstalled ? stat('/tmp/pocket-ap-speedtest/downloading') : null;
+	let stMb = (stStat && stStat.size > 0) ? int((stStat.size + 524288) / 1048576) : 0;
 	return {
 		pkg_manager: pm,
 		wireguard: hasBinary(['/usr/bin/wg', '/sbin/wg']) || !!access('/lib/netifd/proto/wireguard.sh'),
 		openvpn: hasBinary(['/usr/sbin/openvpn', '/usr/bin/openvpn']),
 		tailscale: hasBinary(['/usr/sbin/tailscale', '/usr/bin/tailscale']),
 		adguardhome: !!access('/etc/init.d/adguardhome') || hasBinary(['/usr/bin/AdGuardHome']),
+		speedtest: stInstalled,
+		speedtest_payload_mb: stMb,
 		travelmate: !!access('/etc/init.d/travelmate'),
 		vnstat: hasBinary(['/usr/bin/vnstat', '/usr/sbin/vnstat']),
 		usb_tether: length(glob('/sys/class/net/usb*') ?? []) > 0 ||
@@ -151,6 +156,53 @@ function detectCapabilities() {
 		ping: hasBinary(['/bin/ping', '/usr/bin/ping']),
 		nslookup: hasBinary(['/usr/bin/nslookup', '/bin/nslookup']),
 		traceroute: hasBinary(['/usr/bin/traceroute', '/bin/traceroute'])
+	};
+}
+
+function readInstallTier(caps) {
+	let raw = readfile('/etc/pocket-ap/install-tier.json');
+	if (raw) {
+		try {
+			let j = json(raw);
+			if (type(j) == 'object' && j.tier) return j;
+		} catch (e) {}
+	}
+	// Fallback inference when deployed via package/older deploy without install-tier.json
+	let memKb = 0;
+	let mi = readfile('/proc/meminfo') ?? '';
+	for (let line in split(mi, '\n')) {
+		let m = match(line, /^MemTotal:[ \t]+([0-9]+)/);
+		if (m) { memKb = +m[1]; break; }
+	}
+	let memMb = int(memKb / 1024);
+	let tier = 'full';
+	let label = 'Tier 3 — Full';
+	if (memKb > 0 && memKb < 220000) {
+		tier = 'core';
+		label = 'Tier 1 — Core (Compact Hardware)';
+	} else if (!caps?.adguardhome) {
+		tier = 'standard';
+		label = 'Tier 2 — Standard';
+	}
+	let notes = [];
+	if (!caps?.speedtest) {
+		push(notes, `OpenSpeedTest omitted: requires >=220 MB RAM (device has ${memMb} MB RAM; parallel HTTP streams can OOM-crash 128 MB routers).`);
+	}
+	if (!caps?.adguardhome) {
+		push(notes, `AdGuard Home omitted: requires >=220 MB RAM & >=50 MB free flash (device has ${memMb} MB RAM).`);
+	}
+	return {
+		tier,
+		label,
+		mem_mb: memMb,
+		flash_free_mb: null,
+		installed: {
+			wireguard: !!caps?.wireguard,
+			usb_tether: !!caps?.usb_tether,
+			speedtest: !!caps?.speedtest,
+			adguardhome: !!caps?.adguardhome
+		},
+		skipped_notes: notes
 	};
 }
 
@@ -2464,11 +2516,13 @@ const methods = {
 	telemetry: {
 		call: function() {
 			let phyCaps = readPhyCapabilities();
+			let caps = detectCapabilities();
 			return {
-				version: '0.2.9',
+				version: '0.2.10',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
-				capabilities: detectCapabilities(),
+				capabilities: caps,
+				install_tier: readInstallTier(caps),
 				wireguard: readWireguardDump(),
 				tailscale: readTailscaleStatus(),
 				landing: getLandingMode(),

@@ -104,7 +104,7 @@ export function mockUbusCall(object, method, params = {}) {
   if (object === 'pocket-ap') {
     if (method === 'telemetry') {
       return {
-        version: '0.1.0',
+        version: '0.2.10',
         cpu: { busy: 12000 + tick * 42, total: 100000 + tick * 300 },
         thermal: { max_c: 48.2 + (tick % 4) * 0.4, zones: [{ name: 'cpu_thermal', temp_c: 48.2 }] },
         capabilities: {
@@ -113,6 +113,8 @@ export function mockUbusCall(object, method, params = {}) {
           openvpn: false,
           tailscale: false,
           adguardhome: true,
+          speedtest: true,
+          speedtest_payload_mb: 30,
           travelmate: false,
           vnstat: false,
           usb_tether: false,

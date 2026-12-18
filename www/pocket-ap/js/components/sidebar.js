@@ -66,6 +66,12 @@ function navBadge(id, snap) {
   if (id === 'adblock') {
     if (snap.adblock.portalBypassed) return `<span class="nav-badge warn">portal</span>`;
     if (snap.adblock.active) return `<span class="nav-badge good">on</span>`;
+    if (!snap.adblock.agh?.installed && snap.installTier?.tier && snap.installTier.tier !== 'full') {
+      return `<span class="nav-badge">n/a</span>`;
+    }
+  }
+  if (id === 'speedtest' && snap.capabilities?.speedtest === false) {
+    return `<span class="nav-badge">n/a</span>`;
   }
   return '';
 }

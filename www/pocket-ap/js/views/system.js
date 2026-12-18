@@ -93,13 +93,25 @@ export const systemView = {
                   `).join('')}
                 </div>
 
-                <h4 style="margin-bottom:8px;">Backend Integration Status</h4>
+                <h4 style="margin-bottom:8px;">Backend Integration &amp; Hardware Tier</h4>
                 <div class="kv-box">
                   <div class="kv-row"><span class="kv-k">OpenWrt /ubus</span><span class="kv-v" style="color:var(--good)">Connected</span></div>
                   <div class="kv-row"><span class="kv-k">Pocket-AP Telemetry</span><span class="kv-v" style="color:${snap.pluginOnline ? 'var(--good)' : 'var(--warn)'}">${snap.pluginOnline ? `Active (v${esc(snap.pluginVersion || '0.2')})` : 'Fallback Mode'}</span></div>
+                  <div class="kv-row"><span class="kv-k">Install Tier</span><span class="kv-v">${esc(snap.installTier?.label || 'Tier 3 — Full')}</span></div>
                   <div class="kv-row"><span class="kv-k">Hardware Side Switch</span><span class="kv-v">${sw.supported ? `${sw.position.toUpperCase()} (${esc(sw.action)})` : 'Not detected'}</span></div>
                   <div class="kv-row"><span class="kv-k">Uncommitted UCI changes</span><span class="kv-v">${snap.uciChanges.count}</span></div>
                 </div>
+                ${(snap.installTier?.skipped_notes || []).length ? `
+                  <div class="banner info" style="margin-top:12px;">
+                    ${icon('alert')}
+                    <div>
+                      <strong>Hardware Limitation Notes:</strong>
+                      <ul style="margin:6px 0 0 18px; padding:0; font-size:0.8rem;">
+                        ${snap.installTier.skipped_notes.map((n) => `<li>${esc(n)}</li>`).join('')}
+                      </ul>
+                    </div>
+                  </div>
+                ` : ''}
               </div>
             </div>
           ` : ''}

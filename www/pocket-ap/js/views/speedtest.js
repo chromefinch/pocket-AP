@@ -15,11 +15,48 @@ export const speedtestView = {
       : (snap?.localNet?.ip || '192.168.1.1');
     const proto = window.location.protocol === 'https:' ? 'https:' : 'http:';
     const directUrl = `${proto}//${host}/speedtest/`;
-    const routerName = snap?.board?.hostname || 'AX3000';
+    const routerName = snap?.board?.hostname || 'Router';
+    const routerModel = snap?.board?.model || routerName;
+    const stSupported = snap?.capabilities?.speedtest !== false;
+    const payloadMb = snap?.capabilities?.speedtest_payload_mb || 30;
+    const memMb = snap?.installTier?.mem_mb || Math.round((snap?.system?.memTotalBytes || 0) / (1024 * 1024));
+    const tierLabel = snap?.installTier?.label || 'Tier 1 — Core (Compact Hardware)';
     const activeAps = (snap?.radios || [])
       .filter((r) => r.runtimeUp)
       .map((r) => `${r.bandLabel} Ch ${r.liveChannel || r.channel} (${r.liveHtmode || r.htmode})`)
       .join(' · ');
+
+    if (!stSupported) {
+      container.innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              ${icon('speed')} LAN / Wi-Fi Speed Test
+              <span class="pill warn">Hardware Limitation</span>
+            </div>
+            <span class="pill">${esc(tierLabel)}</span>
+          </div>
+          <div class="card-body">
+            <div class="banner warn" style="margin-bottom:14px;">
+              ${icon('alert')}
+              <div>
+                <strong>OpenSpeedTest is disabled on this device to protect router stability.</strong>
+                <div style="margin-top:4px;">
+                  OpenSpeedTest runs up to 6 parallel HTTP download/upload streams against an in-RAM payload, which can exhaust memory and crash compact routers with &lt;220 MB RAM (such as 128 MB devices like the Netgear R6220).
+                </div>
+              </div>
+            </div>
+            <div class="kv-box">
+              <div class="kv-row"><span class="kv-k">Detected Hardware</span><span class="kv-v">${esc(routerModel)}</span></div>
+              <div class="kv-row"><span class="kv-k">Total RAM</span><span class="kv-v">${memMb ? `${memMb} MB` : 'Unknown'} (requires ≥220 MB RAM)</span></div>
+              <div class="kv-row"><span class="kv-k">Install Tier</span><span class="kv-v">${esc(tierLabel)}</span></div>
+              <div class="kv-row"><span class="kv-k">Recommended Alternative</span><span class="kv-v">Use a lightweight single-stream test (e.g. <code>iperf3</code> on a LAN host) or an external speed test.</span></div>
+            </div>
+          </div>
+        </div>
+      `;
+      return;
+    }
 
     container.innerHTML = `
       <div class="card">
@@ -43,7 +80,7 @@ export const speedtestView = {
               <a href="${esc(directUrl)}" target="_blank" rel="noopener noreferrer" class="mono">${esc(directUrl)}</a>
             </div>
             <div class="hint">
-              Target: <strong>${esc(routerName)}</strong>${activeAps ? ` · ${esc(activeAps)}` : ''} · RAM payload (30 MiB)
+              Target: <strong>${esc(routerName)}</strong>${activeAps ? ` · ${esc(activeAps)}` : ''} · RAM payload (${payloadMb} MiB)
             </div>
           </div>
 

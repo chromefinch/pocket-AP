@@ -788,7 +788,21 @@ export async function fetchSnapshot() {
       wireguard: wgUciIfaces.length > 0,
       openvpn: !!rcServices?.openvpn,
       tailscale: !!rcServices?.tailscale,
-      adguardhome: !!rcServices?.adguardhome
+      adguardhome: !!rcServices?.adguardhome,
+      speedtest: memTotal >= 220 * 1024 * 1024,
+      speedtest_payload_mb: 0
+    },
+    installTier: telemetry?.install_tier ?? {
+      tier: memTotal > 0 && memTotal < 220 * 1024 * 1024 ? 'core' : (rcServices?.adguardhome ? 'full' : 'standard'),
+      label: memTotal > 0 && memTotal < 220 * 1024 * 1024 ? 'Tier 1 — Core (Compact Hardware)' : (rcServices?.adguardhome ? 'Tier 3 — Full' : 'Tier 2 — Standard'),
+      mem_mb: Math.round(memTotal / (1024 * 1024)),
+      flash_free_mb: rootTotal > 0 ? Math.round((rootTotal - rootUsed) / 1024) : null,
+      installed: {
+        wireguard: wgUciIfaces.length > 0,
+        adguardhome: !!rcServices?.adguardhome,
+        speedtest: memTotal >= 220 * 1024 * 1024
+      },
+      skipped_notes: []
     },
     radios,
     extraSsids,

@@ -16,14 +16,15 @@ calc_target_mb() {
 	case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
 	case "$TMP_KB" in ''|*[!0-9]*) TMP_KB=0 ;; esac
 
-	if [ "$MEM_KB" -ge 320000 ]; then
+	# Hard safety guard: refuse OpenSpeedTest on <220 MB RAM routers (e.g. 128 MB Netgear R6220)
+	# where 6 parallel CGI upload/download streams + tmpfs payload can trigger OOM crashes.
+	if [ "$MEM_KB" -lt 220000 ]; then
+		echo 0
+		return
+	elif [ "$MEM_KB" -ge 320000 ]; then
 		MB=30
-	elif [ "$MEM_KB" -ge 160000 ]; then
-		MB=16
-	elif [ "$MEM_KB" -ge 90000 ]; then
-		MB=8
 	else
-		MB=4
+		MB=12
 	fi
 
 	# Never consume more than half of /tmp free space
@@ -36,9 +37,15 @@ calc_target_mb() {
 }
 
 start() {
-	mkdir -p "$PAYLOAD_DIR"
-
 	TARGET_MB="$(calc_target_mb)"
+	if [ "$TARGET_MB" -le 0 ]; then
+		logger -t pocket-ap-speedtest "Refusing to start OpenSpeedTest on <220 MB RAM router (OOM safety guard)"
+		rm -f "$LINK_PATH" "$PAYLOAD_FILE"
+		rmdir "$PAYLOAD_DIR" 2>/dev/null || true
+		return 0
+	fi
+
+	mkdir -p "$PAYLOAD_DIR"
 	TARGET_BYTES=$((TARGET_MB * 1048576))
 
 	# Generate incompressible payload in RAM by repeating one 1 MiB random chunk
@@ -65,13 +72,17 @@ start() {
 		ln -sfn "$PAYLOAD_FILE" "$LINK_PATH"
 	fi
 
-	# Ensure uhttpd allows >= 12 concurrent CGI/ubus workers so 6 upload streams don't starve Pocket-AP
+	# Scale concurrent uhttpd workers to RAM (12 on >=320 MB RAM, 8 on 256 MB RAM)
+	MEM_KB="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+	case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
+	WANT_MAX=8
+	[ "$MEM_KB" -ge 320000 ] && WANT_MAX=12
 	CUR_MAX="$(uci -q get uhttpd.main.max_requests || echo 3)"
 	case "$CUR_MAX" in
 		''|*[!0-9]*) CUR_MAX=3 ;;
 	esac
-	if [ "$CUR_MAX" -lt 12 ]; then
-		uci -q set uhttpd.main.max_requests='12'
+	if [ "$CUR_MAX" -lt "$WANT_MAX" ]; then
+		uci -q set "uhttpd.main.max_requests=${WANT_MAX}"
 		uci -q commit uhttpd
 		/etc/init.d/uhttpd reload >/dev/null 2>&1 || true
 	fi

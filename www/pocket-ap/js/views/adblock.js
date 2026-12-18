@@ -88,15 +88,30 @@ export const adblockView = {
         </div>
 
         <div class="card-body">
-          ${!agh.installed ? `
-            <div class="banner warn">
-              ${icon('alert')}
-              <div>
-                <strong>AdGuard Home is not installed on this router.</strong>
-                Re-run <code>./scripts/deploy.sh</code> (which installs and configures AdGuard Home automatically) or install manually via <code>${esc(pm)} adguardhome</code>.
+          ${!agh.installed ? (() => {
+            const tier = snap.installTier || {};
+            const memMb = tier.mem_mb || Math.round((snap.system?.memTotalBytes || 0) / (1024 * 1024));
+            const flashFreeMb = tier.flash_free_mb != null
+              ? tier.flash_free_mb
+              : (snap.system?.rootTotalKb ? Math.round((snap.system.rootTotalKb - snap.system.rootUsedKb) / 1024) : null);
+            const hwLimited = (memMb > 0 && memMb < 220) || (flashFreeMb != null && flashFreeMb < 50) || tier.tier === 'core' || tier.tier === 'standard';
+            return `
+              <div class="banner warn">
+                ${icon('alert')}
+                <div>
+                  ${hwLimited ? `
+                    <strong>AdGuard Home was skipped on this device (${esc(tier.label || 'Compact Hardware')}).</strong>
+                    <div style="margin-top:4px;">
+                      AdGuard Home requires <strong>≥220 MB RAM</strong> and <strong>≥50 MB free overlay flash</strong> (detected: ${memMb ? `${memMb} MB RAM` : 'compact RAM'}${flashFreeMb != null ? `, ${flashFreeMb} MB free flash` : ''}). Skipping it protects router stability and keeps flash headroom free for core travel-router features.
+                    </div>
+                  ` : `
+                    <strong>AdGuard Home is not installed on this router.</strong>
+                    Re-run <code>./scripts/deploy.sh</code> (with WAN connected) or install manually via <code>${esc(pm)} adguardhome</code>.
+                  `}
+                </div>
               </div>
-            </div>
-          ` : ''}
+            `;
+          })() : ''}
 
           ${agh.installed && !agh.configured ? `
             <div class="banner info" style="align-items:center; justify-content:space-between; flex-wrap:wrap;">

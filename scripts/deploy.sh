@@ -1,8 +1,70 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROUTER="${1:-192.168.1.1}"
-USER="${2:-root}"
+ROUTER=""
+USER=""
+DRY_RUN=0
+REQ_TIER="auto"
+
+usage() {
+  cat <<'EOF'
+Usage: ./scripts/deploy.sh [options] [router_ip] [user]
+
+Options:
+  --dry-run                  Probe router hardware & print the tiered install plan without making changes
+  --tier=auto|core|standard|full
+                             Override automatic hardware tier detection (default: auto)
+  -h, --help                 Show this help message
+
+Hardware Install Tiers (auto-detected from RAM & free overlay flash):
+  Tier 1 (core)     <220 MB RAM or <16 MB free flash
+                    Practical core UI, Hotspot/Guest/Alt SSID, Repeater, MAC/TTL, Captive Portal,
+                    DHCP/Diagnostics, LuCI Bridge (+ WireGuard/USB tether if flash permits).
+                    Skips OpenSpeedTest (prevents OOM crashes on 128 MB routers) & AdGuard Home.
+  Tier 2 (standard) >=220 MB RAM & 16–49 MB free flash
+                    Everything in Core + WireGuard + USB Tethering + RAM-scaled OpenSpeedTest
+                    (+ Top-5 USB Wi-Fi drivers if >=26 MB free flash). Skips AdGuard Home.
+  Tier 3 (full)     >=220 MB RAM & >=50 MB free flash
+                    Everything in Standard + AdGuard Home (DoH & blocklists, RAM-scaled GOMEMLIMIT).
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run)
+      DRY_RUN=1
+      ;;
+    --tier=*)
+      REQ_TIER="${arg#--tier=}"
+      case "$REQ_TIER" in
+        auto|core|standard|full) ;;
+        *) echo "ERROR: invalid --tier value '$REQ_TIER' (expected auto|core|standard|full)" >&2; exit 1 ;;
+      esac
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "ERROR: unknown option '$arg'" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [ -z "$ROUTER" ]; then
+        ROUTER="$arg"
+      elif [ -z "$USER" ]; then
+        USER="$arg"
+      else
+        echo "ERROR: unexpected argument '$arg'" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+ROUTER="${ROUTER:-192.168.1.1}"
+USER="${USER:-root}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -22,7 +84,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> Deploying Pocket-AP to ${USER}@${ROUTER} ..."
+echo "==> Connecting to ${USER}@${ROUTER} ..."
 
 # Open the single master SSH connection up front (supports interactive TTY,
 # SSH keys, or optional SSH_PASS env var via sshpass / macOS built-in expect).
@@ -53,41 +115,261 @@ rssh() {
   ssh -o "ControlPath=${CTL_SOCK}" -o ControlMaster=no "${USER}@${ROUTER}" "$@"
 }
 
-# 1. Deploy static web apps to /www/pocket-ap and /www/speedtest (never touches /www/index.html or LuCI)
-rssh 'mkdir -p /www/pocket-ap /www/speedtest /www/cgi-bin /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/hotplug.d/iface /etc/hotplug.d/net /etc/rc.button /etc/init.d'
-tar -C "${ROOT_DIR}/www" -cf - pocket-ap speedtest | rssh 'rm -rf /www/pocket-ap /www/speedtest && tar -C /www -xf - && chown -R root:root /www/pocket-ap /www/speedtest'
+# 0. Hardware & Safety Pre-Flight Probe (read-only; runs before modifying a single file)
+PROBE_OUT="$(rssh 'sh -s' <<'PROBE_EOF'
+  IS_OPENWRT=0
+  [ -x /sbin/uci ] && [ -x /bin/ubus ] && IS_OPENWRT=1
 
-# 2. Deploy rpcd ACL, ucode backend plugin, captive portal watchdog, AP+STA sync, AdGuard Home helper, client survey worker, TTL/tethering helpers, OpenSpeedTest CGI/init, and hardware switch handler
-tar -C "${ROOT_DIR}/openwrt/files" -cf - \
-  usr/share/rpcd/acl.d/pocket-ap.json \
-  usr/share/rpcd/ucode/pocket-ap \
-  usr/libexec/pocket-ap-portal \
-  usr/libexec/pocket-ap-portal-autologin \
-  usr/libexec/pocket-ap-apsta \
-  usr/libexec/pocket-ap-switch \
-  usr/libexec/pocket-ap-adguard \
-  usr/libexec/pocket-ap-client-survey \
-  usr/libexec/pocket-ap-ttl \
-  usr/libexec/pocket-ap-tether \
-  usr/libexec/pocket-ap-regdb \
-  www/cgi-bin/ost-upload \
-  etc/init.d/pocket-ap-speedtest \
-  etc/init.d/pocket-ap-portal-keepalive \
-  etc/init.d/pocket-ap-regdb \
-  etc/rc.button/BTN_0 \
-  etc/hotplug.d/iface/95-pocket-ap-portal \
-  etc/hotplug.d/iface/96-pocket-ap-apsta \
-  etc/hotplug.d/iface/97-pocket-ap-adguard \
-  etc/hotplug.d/iface/98-pocket-ap-wg-route \
-  etc/hotplug.d/net/94-pocket-ap-usb-wan \
-  etc/hotplug.d/net/95-pocket-ap-tether \
-  | rssh 'tar -C / -xf -'
+  ROOT_RW=0
+  if touch /tmp/.pocket-ap-probe 2>/dev/null; then
+    rm -f /tmp/.pocket-ap-probe
+  fi
+  if awk '$2 == "/" && $4 ~ /(^|,)rw(,|$)/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then
+    ROOT_RW=1
+  fi
 
-# 3. Enforce root ownership, permissions, auto-bind USB WAN on single-NIC SBCs, install packages (flash/RAM-aware), and reload rpcd
-rssh 'sh -s' <<'REMOTE_EOF'
-  chown root:root /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /usr/libexec/pocket-ap-regdb /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/init.d/pocket-ap-regdb /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/iface/98-pocket-ap-wg-route /etc/hotplug.d/net/94-pocket-ap-usb-wan /etc/hotplug.d/net/95-pocket-ap-tether
+  SYSUPG_BUSY=0
+  pidof sysupgrade >/dev/null 2>&1 && SYSUPG_BUSY=1
+
+  MEM_KB="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+  FLASH_KB="$(df -Pk / 2>/dev/null | awk 'NR==2 { print $4 }')"
+  case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
+  case "$FLASH_KB" in ''|*[!0-9]*) FLASH_KB=0 ;; esac
+
+  HAS_USB=0
+  [ -d /sys/bus/usb/devices ] && HAS_USB=1
+
+  HAS_SLIDE_SW=0
+  if [ -r /sys/kernel/debug/gpio ] && grep -q '|mode' /sys/kernel/debug/gpio 2>/dev/null; then
+    HAS_SLIDE_SW=1
+  fi
+
+  HAS_EXISTING_SPA=0
+  [ -d /www/pocket-ap ] && HAS_EXISTING_SPA=1
+
+  BOARD_MODEL="$(cat /tmp/sysinfo/model 2>/dev/null | tr '\n\r' ' ' | sed 's/ *$//' || echo 'OpenWrt Router')"
+  OPENWRT_VER="$(sed -n "s/^DISTRIB_DESCRIPTION=['\"]\?\([^'\"]*\)['\"]\?/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1 || true)"
+  [ -z "$OPENWRT_VER" ] && OPENWRT_VER="$(sed -n "s/^PRETTY_NAME=['\"]\?\([^'\"]*\)['\"]\?/\1/p" /etc/os-release 2>/dev/null | head -n 1 || echo 'OpenWrt')"
+
+  printf 'IS_OPENWRT=%s\nROOT_RW=%s\nSYSUPG_BUSY=%s\nMEM_KB=%s\nFLASH_KB=%s\nHAS_USB=%s\nHAS_SLIDE_SW=%s\nHAS_EXISTING_SPA=%s\nBOARD_MODEL=%s\nOPENWRT_VER=%s\n' \
+    "$IS_OPENWRT" "$ROOT_RW" "$SYSUPG_BUSY" "$MEM_KB" "$FLASH_KB" "$HAS_USB" "$HAS_SLIDE_SW" "$HAS_EXISTING_SPA" "$BOARD_MODEL" "$OPENWRT_VER"
+PROBE_EOF
+)"
+
+probe_val() {
+  printf '%s\n' "$PROBE_OUT" | sed -n "s/^${1}=//p" | head -n 1
+}
+
+IS_OPENWRT="$(probe_val IS_OPENWRT)"
+ROOT_RW="$(probe_val ROOT_RW)"
+SYSUPG_BUSY="$(probe_val SYSUPG_BUSY)"
+MEM_KB="$(probe_val MEM_KB)"
+FLASH_KB="$(probe_val FLASH_KB)"
+HAS_USB="$(probe_val HAS_USB)"
+HAS_SLIDE_SW="$(probe_val HAS_SLIDE_SW)"
+HAS_EXISTING_SPA="$(probe_val HAS_EXISTING_SPA)"
+BOARD_MODEL="$(probe_val BOARD_MODEL)"
+OPENWRT_VER="$(probe_val OPENWRT_VER)"
+
+case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
+case "$FLASH_KB" in ''|*[!0-9]*) FLASH_KB=0 ;; esac
+MEM_MB=$((MEM_KB / 1024))
+FLASH_MB=$((FLASH_KB / 1024))
+
+if [ "$IS_OPENWRT" != "1" ]; then
+  echo "ERROR: Target ${ROUTER} does not appear to be an OpenWrt system (missing /sbin/uci or /bin/ubus). Aborting safely." >&2
+  exit 1
+fi
+if [ "$ROOT_RW" != "1" ]; then
+  echo "ERROR: Target root filesystem (/) is mounted read-only. Aborting before making any changes." >&2
+  exit 1
+fi
+if [ "$SYSUPG_BUSY" = "1" ]; then
+  echo "ERROR: Target is currently running sysupgrade. Wait for reboot and re-run deploy.sh." >&2
+  exit 1
+fi
+if [ "$FLASH_KB" -lt 2048 ] && [ "$HAS_EXISTING_SPA" != "1" ]; then
+  echo "ERROR: Insufficient free flash (${FLASH_MB} MB free; need >=2 MB for core UI). Aborting safely." >&2
+  exit 1
+fi
+
+# Determine hardware capability tier (practical core first; heavy add-ons gated by RAM & flash)
+if [ "$REQ_TIER" = "auto" ]; then
+  if [ "$MEM_KB" -lt 220000 ] || [ "$FLASH_KB" -lt 16000 ]; then
+    TIER="core"
+  elif [ "$FLASH_KB" -lt 50000 ]; then
+    TIER="standard"
+  else
+    TIER="full"
+  fi
+else
+  TIER="$REQ_TIER"
+fi
+
+INSTALL_SPEEDTEST=0
+INSTALL_ADGUARD=0
+INSTALL_WIFI_BUNDLE=0
+TIER_LABEL="Tier 1 — Core (Compact Hardware)"
+
+case "$TIER" in
+  core)
+    TIER_LABEL="Tier 1 — Core (Compact Hardware)"
+    INSTALL_SPEEDTEST=0
+    INSTALL_ADGUARD=0
+    INSTALL_WIFI_BUNDLE=0
+    ;;
+  standard)
+    TIER_LABEL="Tier 2 — Standard"
+    [ "$MEM_KB" -ge 220000 ] && INSTALL_SPEEDTEST=1
+    INSTALL_ADGUARD=0
+    [ "$HAS_USB" = "1" ] && [ "$FLASH_KB" -ge 26000 ] && INSTALL_WIFI_BUNDLE=1
+    ;;
+  full)
+    TIER_LABEL="Tier 3 — Full"
+    [ "$MEM_KB" -ge 220000 ] && INSTALL_SPEEDTEST=1
+    [ "$MEM_KB" -ge 220000 ] && [ "$FLASH_KB" -ge 50000 ] && INSTALL_ADGUARD=1
+    [ "$HAS_USB" = "1" ] && [ "$FLASH_KB" -ge 26000 ] && INSTALL_WIFI_BUNDLE=1
+    ;;
+esac
+
+# Enforce hardware safety floor even if --tier=full was forced on a 128 MB router
+if [ "$REQ_TIER" != "auto" ] && [ "$MEM_KB" -lt 220000 ]; then
+  echo "WARN: Device has ${MEM_MB} MB RAM (<220 MB). Downgrading to Tier 1 (Core) and keeping OpenSpeedTest/AdGuard Home disabled to prevent OOM crashes."
+  TIER="core"
+  TIER_LABEL="Tier 1 — Core (Compact Hardware)"
+  INSTALL_SPEEDTEST=0
+  INSTALL_ADGUARD=0
+  INSTALL_WIFI_BUNDLE=0
+fi
+
+echo ""
+echo "==> Target Hardware Pre-Flight"
+echo "    Device:         ${BOARD_MODEL}"
+echo "    Firmware:       ${OPENWRT_VER}"
+echo "    Resources:      ${MEM_MB} MB RAM, ${FLASH_MB} MB free flash, USB=$([ "$HAS_USB" = "1" ] && echo yes || echo no), SlideSwitch=$([ "$HAS_SLIDE_SW" = "1" ] && echo yes || echo no)"
+echo "    Install Tier:   ${TIER_LABEL}"
+echo "    Core UI + RPC:  Enabled (Hotspot, Guest/Alt SSID, Repeater, MAC/TTL, Portal, DHCP, VPN UI, Diagnostics)"
+echo "    OpenSpeedTest:  $([ "$INSTALL_SPEEDTEST" = "1" ] && echo "Enabled (RAM-scaled payload)" || echo "Skipped — requires >=220 MB RAM to prevent OOM crashes on compact routers")"
+echo "    AdGuard Home:   $([ "$INSTALL_ADGUARD" = "1" ] && echo "Enabled (DoH + RAM-scaled GOMEMLIMIT)" || echo "Skipped — requires >=220 MB RAM & >=50 MB free flash")"
+echo "    USB Wi-Fi Pack: $([ "$INSTALL_WIFI_BUNDLE" = "1" ] && echo "Top-5 drivers + plugged-in matches (8 MB flash floor)" || echo "Plugged-in adapter match only if >=10 MB free flash (Top-5 bundle needs >=26 MB)")"
+echo ""
+
+if [ "$DRY_RUN" = "1" ]; then
+  echo "==> Dry-run complete. No changes were made to ${ROUTER}."
+  exit 0
+fi
+
+echo "==> Deploying Pocket-AP (${TIER_LABEL}) to ${USER}@${ROUTER} ..."
+
+# 1. Deploy static web apps (always /www/pocket-ap; /www/speedtest only on Tier 2/3)
+rssh 'mkdir -p /www/pocket-ap /www/cgi-bin /usr/share/rpcd/acl.d /usr/share/rpcd/ucode /usr/libexec /etc/pocket-ap /etc/hotplug.d/iface /etc/hotplug.d/net /etc/rc.button /etc/init.d'
+if [ "$INSTALL_SPEEDTEST" = "1" ]; then
+  tar -C "${ROOT_DIR}/www" -cf - pocket-ap speedtest | rssh 'rm -rf /www/pocket-ap /www/speedtest && tar -C /www -xf - && chown -R root:root /www/pocket-ap /www/speedtest'
+else
+  tar -C "${ROOT_DIR}/www" -cf - pocket-ap | rssh 'rm -rf /www/pocket-ap /www/speedtest /tmp/pocket-ap-speedtest /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest && tar -C /www -xf - && chown -R root:root /www/pocket-ap'
+fi
+
+# 2. Deploy rpcd ACL, ucode backend plugin, and tier-appropriate helpers/hooks
+BACKEND_FILES=(
+  usr/share/rpcd/acl.d/pocket-ap.json
+  usr/share/rpcd/ucode/pocket-ap
+  usr/libexec/pocket-ap-portal
+  usr/libexec/pocket-ap-portal-autologin
+  usr/libexec/pocket-ap-apsta
+  usr/libexec/pocket-ap-switch
+  usr/libexec/pocket-ap-adguard
+  usr/libexec/pocket-ap-client-survey
+  usr/libexec/pocket-ap-ttl
+  usr/libexec/pocket-ap-tether
+  usr/libexec/pocket-ap-regdb
+  etc/init.d/pocket-ap-portal-keepalive
+  etc/init.d/pocket-ap-regdb
+  etc/hotplug.d/iface/95-pocket-ap-portal
+  etc/hotplug.d/iface/96-pocket-ap-apsta
+  etc/hotplug.d/iface/97-pocket-ap-adguard
+  etc/hotplug.d/iface/98-pocket-ap-wg-route
+  etc/hotplug.d/net/94-pocket-ap-usb-wan
+  etc/hotplug.d/net/95-pocket-ap-tether
+)
+if [ "$INSTALL_SPEEDTEST" = "1" ]; then
+  BACKEND_FILES+=(
+    www/cgi-bin/ost-upload
+    etc/init.d/pocket-ap-speedtest
+  )
+fi
+if [ "$HAS_SLIDE_SW" = "1" ]; then
+  BACKEND_FILES+=(
+    etc/rc.button/BTN_0
+  )
+fi
+
+tar -C "${ROOT_DIR}/openwrt/files" -cf - "${BACKEND_FILES[@]}" | rssh 'tar -C / -xf -'
+
+# 3. Enforce permissions, auto-bind USB WAN on single-NIC SBCs, install tier-matched packages, record hardware tier manifest, and reload rpcd
+{
+  printf "POCKET_AP_TIER='%s'\n" "$TIER"
+  printf "POCKET_AP_TIER_LABEL='%s'\n" "$TIER_LABEL"
+  printf "POCKET_AP_INSTALL_SPEEDTEST='%s'\n" "$INSTALL_SPEEDTEST"
+  printf "POCKET_AP_INSTALL_ADGUARD='%s'\n" "$INSTALL_ADGUARD"
+  printf "POCKET_AP_INSTALL_WIFI_BUNDLE='%s'\n" "$INSTALL_WIFI_BUNDLE"
+  printf "POCKET_AP_HAS_SLIDE_SW='%s'\n" "$HAS_SLIDE_SW"
+  cat <<'REMOTE_EOF'
+  for _f in \
+    /usr/share/rpcd/acl.d/pocket-ap.json \
+    /usr/share/rpcd/ucode/pocket-ap \
+    /usr/libexec/pocket-ap-portal \
+    /usr/libexec/pocket-ap-portal-autologin \
+    /usr/libexec/pocket-ap-apsta \
+    /usr/libexec/pocket-ap-switch \
+    /usr/libexec/pocket-ap-adguard \
+    /usr/libexec/pocket-ap-client-survey \
+    /usr/libexec/pocket-ap-ttl \
+    /usr/libexec/pocket-ap-tether \
+    /usr/libexec/pocket-ap-regdb \
+    /www/cgi-bin/ost-upload \
+    /etc/init.d/pocket-ap-speedtest \
+    /etc/init.d/pocket-ap-portal-keepalive \
+    /etc/init.d/pocket-ap-regdb \
+    /etc/rc.button/BTN_0 \
+    /etc/hotplug.d/iface/95-pocket-ap-portal \
+    /etc/hotplug.d/iface/96-pocket-ap-apsta \
+    /etc/hotplug.d/iface/97-pocket-ap-adguard \
+    /etc/hotplug.d/iface/98-pocket-ap-wg-route \
+    /etc/hotplug.d/net/94-pocket-ap-usb-wan \
+    /etc/hotplug.d/net/95-pocket-ap-tether; do
+    [ -e "$_f" ] || continue
+    chown root:root "$_f"
+  done
   chmod 644 /usr/share/rpcd/acl.d/pocket-ap.json /usr/share/rpcd/ucode/pocket-ap
-  chmod 755 /usr/libexec/pocket-ap-portal /usr/libexec/pocket-ap-portal-autologin /usr/libexec/pocket-ap-apsta /usr/libexec/pocket-ap-switch /usr/libexec/pocket-ap-adguard /usr/libexec/pocket-ap-client-survey /usr/libexec/pocket-ap-ttl /usr/libexec/pocket-ap-tether /usr/libexec/pocket-ap-regdb /www/cgi-bin/ost-upload /etc/init.d/pocket-ap-speedtest /etc/init.d/pocket-ap-portal-keepalive /etc/init.d/pocket-ap-regdb /etc/rc.button/BTN_0 /etc/hotplug.d/iface/95-pocket-ap-portal /etc/hotplug.d/iface/96-pocket-ap-apsta /etc/hotplug.d/iface/97-pocket-ap-adguard /etc/hotplug.d/iface/98-pocket-ap-wg-route /etc/hotplug.d/net/94-pocket-ap-usb-wan /etc/hotplug.d/net/95-pocket-ap-tether
+  for _x in \
+    /usr/libexec/pocket-ap-portal \
+    /usr/libexec/pocket-ap-portal-autologin \
+    /usr/libexec/pocket-ap-apsta \
+    /usr/libexec/pocket-ap-switch \
+    /usr/libexec/pocket-ap-adguard \
+    /usr/libexec/pocket-ap-client-survey \
+    /usr/libexec/pocket-ap-ttl \
+    /usr/libexec/pocket-ap-tether \
+    /usr/libexec/pocket-ap-regdb \
+    /www/cgi-bin/ost-upload \
+    /etc/init.d/pocket-ap-speedtest \
+    /etc/init.d/pocket-ap-portal-keepalive \
+    /etc/init.d/pocket-ap-regdb \
+    /etc/rc.button/BTN_0 \
+    /etc/hotplug.d/iface/95-pocket-ap-portal \
+    /etc/hotplug.d/iface/96-pocket-ap-apsta \
+    /etc/hotplug.d/iface/97-pocket-ap-adguard \
+    /etc/hotplug.d/iface/98-pocket-ap-wg-route \
+    /etc/hotplug.d/net/94-pocket-ap-usb-wan \
+    /etc/hotplug.d/net/95-pocket-ap-tether; do
+    [ -e "$_x" ] && chmod 755 "$_x"
+  done
+
+  # Clean up stale speedtest init symlinks if omitted on Tier 1 hardware
+  if [ "$POCKET_AP_INSTALL_SPEEDTEST" != "1" ]; then
+    rm -f /etc/rc.d/S*pocket-ap-speedtest /etc/rc.d/K*pocket-ap-speedtest /tmp/pocket-ap-speedtest/downloading 2>/dev/null || true
+    rmdir /tmp/pocket-ap-speedtest 2>/dev/null || true
+  fi
 
   free_flash_kb() {
     _fk="$(df -Pk / 2>/dev/null | awk 'NR==2 { print $4 }')"
@@ -146,7 +428,6 @@ rssh 'sh -s' <<'REMOTE_EOF'
           uci -q commit network
           ubus call network reload >/dev/null 2>&1 || true
           ifup wan >/dev/null 2>&1 || true
-          # Brief wait for DHCP lease on newly bound USB WAN
           _w=0
           while [ "$_w" -lt 6 ]; do
             ip route 2>/dev/null | grep -q "^default " && break
@@ -170,7 +451,7 @@ rssh 'sh -s' <<'REMOTE_EOF'
     echo "==> Router has no internet uplink right now — skipping optional package installs (re-run deploy.sh once WAN is connected)."
   fi
 
-  # Ensure core rpcd / ubus / ucode dependencies on minimal OpenWrt builds
+  # --- PRACTICAL CORE PACKAGES FIRST (all tiers) ---
   if [ "$_ONLINE" = "1" ]; then
     _CORE_MISSING=""
     [ ! -f /usr/lib/uhttpd_ubus.so ] && _CORE_MISSING="$_CORE_MISSING uhttpd-mod-ubus"
@@ -182,24 +463,50 @@ rssh 'sh -s' <<'REMOTE_EOF'
     if [ -n "$_CORE_MISSING" ]; then
       echo "==> Installing core RPC/helper packages (${_CORE_MISSING# })..."
       for _cp in $_CORE_MISSING; do
+        if [ "$(free_flash_kb)" -lt 2048 ]; then
+          echo "WARN: stopping core package installs (<2 MB free flash left)."
+          break
+        fi
         pkg_install "$_cp" >/dev/null 2>&1 || echo "WARN: failed to install $_cp"
       done
     fi
   fi
 
+  # Practical networking #1: WireGuard VPN (needs >=6 MB free flash)
   if [ "$_ONLINE" = "1" ] && { [ ! -x /usr/bin/wg ] || [ ! -f /lib/netifd/proto/wireguard.sh ]; }; then
-    if [ "$(free_flash_kb)" -ge 4000 ]; then
+    if [ "$(free_flash_kb)" -ge 6000 ]; then
       echo "==> Installing WireGuard (kmod-wireguard, wireguard-tools, luci-proto-wireguard)..."
       pkg_install kmod-wireguard wireguard-tools luci-proto-wireguard || echo "WARN: wireguard install failed"
       modprobe wireguard 2>/dev/null || true
-      echo "==> WireGuard packages freshly installed. Reboot the router once (or run /etc/init.d/network restart) so netifd registers the wireguard protocol handler."
+      echo "==> WireGuard packages freshly installed. Reboot once (or reload network) so netifd registers the wireguard handler."
     else
-      echo "==> Skipping WireGuard auto-install (low free flash: $(($(free_flash_kb) / 1024)) MB)."
+      echo "==> Skipping WireGuard auto-install (low free flash: $(($(free_flash_kb) / 1024)) MB; needs >=6 MB)."
     fi
   fi
 
-  # Top 5 most popular OpenWrt USB Wi-Fi drivers (plus hardware-matched extras if plugged in)
-  # Works on any USB-capable OpenWrt device (SBCs & routers) while enforcing a strict 8 MB free-flash safety floor.
+  # Practical networking #2: USB Smartphone Tethering (needs USB bus & >=8 MB free flash)
+  if [ "$_ONLINE" = "1" ] && [ -d /sys/bus/usb/devices ] && { [ ! -x /usr/sbin/usbmuxd ] || [ ! -d /sys/module/ipheth ] || [ ! -d /sys/module/rndis_host ] || [ ! -d /sys/module/cdc_ncm ] || [ ! -d /sys/module/cdc_ether ]; }; then
+    if [ "$(free_flash_kb)" -ge 8000 ]; then
+      echo "==> Ensuring USB Smartphone Tethering packages (iOS ipheth/usbmuxd & Android rndis/cdc_ncm/cdc_ether)..."
+      pkg_install kmod-usb-net-ipheth usbmuxd kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether >/dev/null 2>&1 || \
+        echo "WARN: usb tethering package install failed"
+      for _mod in ipheth rndis_host cdc_ncm cdc_ether; do
+        modprobe "$_mod" 2>/dev/null || true
+      done
+    else
+      echo "==> Skipping USB Smartphone Tethering packages (low free flash: $(($(free_flash_kb) / 1024)) MB; needs >=8 MB)."
+    fi
+  fi
+  if [ -x /etc/init.d/usbmuxd ]; then
+    /etc/init.d/usbmuxd enable >/dev/null 2>&1 || true
+    /etc/init.d/usbmuxd start >/dev/null 2>&1 || true
+  fi
+  if [ -f /etc/pocket-ap/ttl.json ]; then
+    /usr/libexec/pocket-ap-ttl apply >/dev/null 2>&1 || true
+  fi
+
+  # Practical networking #3: USB Wi-Fi drivers (hardware-matched first; Top-5 bundle on Tier 2/3 with >=26 MB free flash & 8 MB safety floor)
+  _WIFI_BUNDLE_DONE=0
   if [ "$_ONLINE" = "1" ] && [ -d /sys/bus/usb/devices ]; then
     _UFLASH_KB="$(free_flash_kb)"
     _MATCH_WIFI=""
@@ -230,11 +537,10 @@ rssh 'sh -s' <<'REMOTE_EOF'
     done
 
     _USB_WIFI_PKGS=""
-    if [ "$_UFLASH_KB" -ge 26000 ]; then
-      # Hardware-matched plugged-in adapters first, then Top 5 most common OpenWrt USB Wi-Fi drivers
+    if [ "$POCKET_AP_INSTALL_WIFI_BUNDLE" = "1" ] && [ "$_UFLASH_KB" -ge 26000 ]; then
       _USB_WIFI_PKGS="$_MATCH_WIFI kmod-mt76x2u kmod-mt7921u kmod-rtl8xxxu kmod-rtw88-8822bu kmod-rt2800-usb"
+      _WIFI_BUNDLE_DONE=1
     elif [ "$_UFLASH_KB" -ge 10000 ] && [ -n "$_MATCH_WIFI" ]; then
-      # Compact flash: install only drivers matching currently plugged-in USB Wi-Fi hardware
       _USB_WIFI_PKGS="$_MATCH_WIFI"
     else
       echo "==> Skipping USB Wi-Fi driver bundle (needs >=26 MB free flash; device has $((_UFLASH_KB / 1024)) MB free)."
@@ -263,7 +569,6 @@ rssh 'sh -s' <<'REMOTE_EOF'
     if [ -n "$_NEED_WIFI" ]; then
       echo "==> Installing USB Wi-Fi drivers (${_NEED_WIFI# })..."
       for _wp in $_NEED_WIFI; do
-        # Re-check free flash before EVERY package so overlay can never fill to 100%
         if [ "$(free_flash_kb)" -lt 8192 ]; then
           echo "==> Stopping USB Wi-Fi driver installs to preserve >=8 MB free flash headroom ($(($(free_flash_kb) / 1024)) MB left)."
           break
@@ -278,11 +583,14 @@ rssh 'sh -s' <<'REMOTE_EOF'
     fi
   fi
 
-  if [ "$_ONLINE" = "1" ] && [ ! -x /usr/bin/AdGuardHome ]; then
+  # --- OPTIONAL ADD-ONS (Tier 2 / Tier 3 only) ---
+
+  # Add-on #1: AdGuard Home (Tier 3 Full: >=220 MB RAM & >=50 MB free flash)
+  if [ "$POCKET_AP_INSTALL_ADGUARD" = "1" ] && [ "$_ONLINE" = "1" ] && [ ! -x /usr/bin/AdGuardHome ]; then
     _MEM_KB="$(total_mem_kb)"
     _FLASH_KB="$(free_flash_kb)"
     if [ "$_MEM_KB" -ge 220000 ] && [ "$_FLASH_KB" -ge 50000 ]; then
-      echo "==> Installing AdGuard Home..."
+      echo "==> Installing AdGuard Home (Tier 3 add-on)..."
       pkg_install adguardhome || echo "WARN: adguardhome install failed"
     else
       echo "==> Skipping AdGuard Home auto-install (needs >=220 MB RAM & >=50 MB free flash; device has $((_MEM_KB / 1024)) MB RAM & $((_FLASH_KB / 1024)) MB free flash)."
@@ -291,26 +599,6 @@ rssh 'sh -s' <<'REMOTE_EOF'
   if [ -x /usr/bin/AdGuardHome ]; then
     echo "==> Configuring AdGuard Home (127.0.0.1:5353 + Web UI :3000)..."
     /usr/libexec/pocket-ap-adguard setup || echo "WARN: AdGuard Home setup returned non-zero"
-  fi
-
-  if [ "$_ONLINE" = "1" ] && [ -d /sys/bus/usb/devices ] && { [ ! -x /usr/sbin/usbmuxd ] || [ ! -d /sys/module/ipheth ] || [ ! -d /sys/module/rndis_host ] || [ ! -d /sys/module/cdc_ncm ] || [ ! -d /sys/module/cdc_ether ]; }; then
-    if [ "$(free_flash_kb)" -ge 5000 ]; then
-      echo "==> Ensuring USB Smartphone Tethering packages (iOS ipheth/usbmuxd & Android rndis/cdc_ncm/cdc_ether)..."
-      pkg_install kmod-usb-net-ipheth usbmuxd kmod-usb-net-rndis kmod-usb-net-cdc-ncm kmod-usb-net-cdc-ether >/dev/null 2>&1 || \
-        echo "WARN: usb tethering package install failed"
-      for _mod in ipheth rndis_host cdc_ncm cdc_ether; do
-        modprobe "$_mod" 2>/dev/null || true
-      done
-    else
-      echo "==> Skipping USB Smartphone Tethering packages (low free flash: $(($(free_flash_kb) / 1024)) MB)."
-    fi
-  fi
-  if [ -x /etc/init.d/usbmuxd ]; then
-    /etc/init.d/usbmuxd enable >/dev/null 2>&1 || true
-    /etc/init.d/usbmuxd start >/dev/null 2>&1 || true
-  fi
-  if [ -f /etc/pocket-ap/ttl.json ]; then
-    /usr/libexec/pocket-ap-ttl apply >/dev/null 2>&1 || true
   fi
 
   # Ensure distinct uplink/WireGuard routing metrics (wg=5, wan=10, tethering=20, wwan=30)
@@ -336,7 +624,7 @@ rssh 'sh -s' <<'REMOTE_EOF'
       _MCHG=1
     fi
   done
-  if [ "$_MCHG" = "1" ]; then
+  if [ "$_MCHG" = "1" ] && uci -q get network.lan.proto >/dev/null 2>&1; then
     echo "==> Applying distinct uplink & WireGuard routing metrics (wg=5, wan=10, tethering=20, wwan=30)..."
     uci -q commit network
     ubus call network reload >/dev/null 2>&1 || true
@@ -345,18 +633,95 @@ rssh 'sh -s' <<'REMOTE_EOF'
   /etc/init.d/pocket-ap-regdb enable >/dev/null 2>&1 || true
   /etc/init.d/pocket-ap-regdb start >/dev/null 2>&1 || true
 
-  echo "==> Enabling OpenSpeedTest RAM payload (/www/speedtest/)..."
-  /etc/init.d/pocket-ap-speedtest enable >/dev/null 2>&1 || true
-  /etc/init.d/pocket-ap-speedtest start
+  # Add-on #2: OpenSpeedTest (Tier 2/3: requires >=220 MB RAM to avoid OOM crashes on 128 MB routers)
+  if [ "$POCKET_AP_INSTALL_SPEEDTEST" = "1" ] && [ -x /etc/init.d/pocket-ap-speedtest ]; then
+    echo "==> Enabling OpenSpeedTest RAM payload (/www/speedtest/)..."
+    /etc/init.d/pocket-ap-speedtest enable >/dev/null 2>&1 || true
+    /etc/init.d/pocket-ap-speedtest start
+  else
+    echo "==> OpenSpeedTest skipped on ${POCKET_AP_TIER_LABEL} (requires >=220 MB RAM; parallel streams can OOM-crash 128 MB routers)."
+  fi
+
+  # Write hardware tier & limitation manifest for Pocket-AP UI visibility
+  _FIN_MEM_MB="$(($(total_mem_kb) / 1024))"
+  _FIN_FLASH_MB="$(($(free_flash_kb) / 1024))"
+  _HAS_WG=false; { [ -x /usr/bin/wg ] || [ -f /lib/netifd/proto/wireguard.sh ]; } && _HAS_WG=true
+  _HAS_TETH=false; { [ -d /sys/module/ipheth ] || [ -d /sys/module/rndis_host ] || [ -d /sys/module/cdc_ncm ] || [ -d /sys/module/cdc_ether ] || [ -x /usr/sbin/usbmuxd ]; } && _HAS_TETH=true
+  _HAS_ST=false; [ "$POCKET_AP_INSTALL_SPEEDTEST" = "1" ] && [ -f /www/speedtest/index.html ] && _HAS_ST=true
+  _HAS_AGH=false; [ -x /usr/bin/AdGuardHome ] && _HAS_AGH=true
+  _HAS_WFB=false; [ "$_WIFI_BUNDLE_DONE" = "1" ] && _HAS_WFB=true
+
+  _NOTES=""
+  add_note() {
+    if [ -n "$_NOTES" ]; then
+      _NOTES="${_NOTES},\"$1\""
+    else
+      _NOTES="\"$1\""
+    fi
+  }
+  if [ "$_HAS_ST" != "true" ]; then
+    add_note "OpenSpeedTest omitted: requires >=220 MB RAM (device has ${_FIN_MEM_MB} MB RAM; 6 parallel HTTP streams + tmpfs payload can OOM-crash 128 MB routers)."
+  fi
+  if [ "$_HAS_AGH" != "true" ]; then
+    add_note "AdGuard Home omitted: requires >=220 MB RAM & >=50 MB free flash (device has ${_FIN_MEM_MB} MB RAM, ${_FIN_FLASH_MB} MB free flash)."
+  fi
+  if [ -d /sys/bus/usb/devices ] && [ "$_HAS_WFB" != "true" ]; then
+    add_note "Top-5 USB Wi-Fi driver bundle omitted: requires >=26 MB free flash (plugged-in adapters still auto-match when >=10 MB free)."
+  fi
+  if [ "$POCKET_AP_HAS_SLIDE_SW" != "1" ]; then
+    add_note "Hardware side-switch (BTN_0) handler omitted: no GPIO slide switch detected on this board."
+  fi
+
+  mkdir -p /etc/pocket-ap
+  cat > /etc/pocket-ap/install-tier.json <<TIER_EOF
+{
+  "tier": "${POCKET_AP_TIER}",
+  "label": "${POCKET_AP_TIER_LABEL}",
+  "mem_mb": ${_FIN_MEM_MB},
+  "flash_free_mb": ${_FIN_FLASH_MB},
+  "installed": {
+    "wireguard": ${_HAS_WG},
+    "usb_tether": ${_HAS_TETH},
+    "usb_wifi_bundle": ${_HAS_WFB},
+    "speedtest": ${_HAS_ST},
+    "adguardhome": ${_HAS_AGH}
+  },
+  "skipped_notes": [${_NOTES}]
+}
+TIER_EOF
+  chmod 644 /etc/pocket-ap/install-tier.json
+
+  # Pre-restart syntax validation so a broken plugin/ACL can never take down rpcd or LuCI
+  if command -v ucode >/dev/null 2>&1; then
+    ucode -c /usr/share/rpcd/ucode/pocket-ap >/dev/null 2>&1 || {
+      echo "ERROR: ucode syntax check failed for /usr/share/rpcd/ucode/pocket-ap!" >&2
+      exit 1
+    }
+  fi
+  if command -v jsonfilter >/dev/null 2>&1; then
+    jsonfilter -i /usr/share/rpcd/acl.d/pocket-ap.json -e '@["pocket-ap"]' >/dev/null 2>&1 || {
+      echo "ERROR: invalid JSON in /usr/share/rpcd/acl.d/pocket-ap.json!" >&2
+      exit 1
+    }
+  fi
 
   /etc/init.d/rpcd restart
   sleep 1
   ubus -v list pocket-ap
 REMOTE_EOF
+} | rssh 'sh -s'
 
 echo ""
-echo "==> Pocket-AP deployed successfully!"
+echo "==> Pocket-AP deployed successfully (${TIER_LABEL})!"
 echo "    Pocket-AP URL:    http://${ROUTER}/pocket-ap/"
-echo "    Speed Test URL:   http://${ROUTER}/speedtest/"
-echo "    AdGuard Home UI:  http://${ROUTER}:3000/"
+if [ "$INSTALL_SPEEDTEST" = "1" ]; then
+  echo "    Speed Test URL:   http://${ROUTER}/speedtest/"
+else
+  echo "    Speed Test:       Disabled (hardware note: requires >=220 MB RAM; skipped to prevent OOM crashes)"
+fi
+if [ "$INSTALL_ADGUARD" = "1" ]; then
+  echo "    AdGuard Home UI:  http://${ROUTER}:3000/"
+else
+  echo "    AdGuard Home:     Skipped (hardware note: requires >=220 MB RAM & >=50 MB free flash)"
+fi
 echo "    Stock LuCI:       http://${ROUTER}/"

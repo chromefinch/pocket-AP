@@ -50,6 +50,7 @@ ssh "${USER}@${ROUTER}" '
   rm -f /etc/hotplug.d/iface/98-pocket-ap-wg-route
   rm -f /etc/hotplug.d/net/94-pocket-ap-usb-wan
   rm -f /etc/hotplug.d/net/95-pocket-ap-tether
+  rm -f /etc/pocket-ap/install-tier.json
   if [ -f /etc/nftables.d/95-pocket-ap-ttl.nft ]; then
     rm -f /etc/nftables.d/95-pocket-ap-ttl.nft
     /etc/init.d/firewall reload >/dev/null 2>&1 || true
