@@ -71,6 +71,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Use a single multiplexed SSH ControlMaster connection so password-protected
 # routers prompt at most ONCE (and never conflict with piped tar streams).
 CTL_SOCK="/tmp/pocket-ap-ssh-$$.sock"
+PROBE_TMP="/tmp/pocket-ap-probe-$$.out"
 SSH_OPTS=(
   -o StrictHostKeyChecking=accept-new
   -o ControlMaster=auto
@@ -80,7 +81,7 @@ SSH_OPTS=(
 
 cleanup() {
   ssh -S "${CTL_SOCK}" -O exit "${USER}@${ROUTER}" >/dev/null 2>&1 || true
-  rm -f "${CTL_SOCK}"
+  rm -f "${CTL_SOCK}" "${PROBE_TMP}"
 }
 trap cleanup EXIT
 
@@ -116,7 +117,7 @@ rssh() {
 }
 
 # 0. Hardware & Safety Pre-Flight Probe (read-only; runs before modifying a single file)
-PROBE_OUT="$(rssh 'sh -s' <<'PROBE_EOF'
+rssh 'sh -s' > "${PROBE_TMP}" <<'PROBE_EOF'
   IS_OPENWRT=0
   [ -x /sbin/uci ] && [ -x /bin/ubus ] && IS_OPENWRT=1
 
@@ -148,13 +149,14 @@ PROBE_OUT="$(rssh 'sh -s' <<'PROBE_EOF'
   [ -d /www/pocket-ap ] && HAS_EXISTING_SPA=1
 
   BOARD_MODEL="$(cat /tmp/sysinfo/model 2>/dev/null | tr '\n\r' ' ' | sed 's/ *$//' || echo 'OpenWrt Router')"
-  OPENWRT_VER="$(sed -n "s/^DISTRIB_DESCRIPTION=['\"]\?\([^'\"]*\)['\"]\?/\1/p" /etc/openwrt_release 2>/dev/null | head -n 1 || true)"
-  [ -z "$OPENWRT_VER" ] && OPENWRT_VER="$(sed -n "s/^PRETTY_NAME=['\"]\?\([^'\"]*\)['\"]\?/\1/p" /etc/os-release 2>/dev/null | head -n 1 || echo 'OpenWrt')"
+  OPENWRT_VER="$(grep '^DISTRIB_DESCRIPTION=' /etc/openwrt_release 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '\047\042')"
+  [ -z "$OPENWRT_VER" ] && OPENWRT_VER="$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '\047\042')"
+  [ -z "$OPENWRT_VER" ] && OPENWRT_VER="OpenWrt"
 
   printf 'IS_OPENWRT=%s\nROOT_RW=%s\nSYSUPG_BUSY=%s\nMEM_KB=%s\nFLASH_KB=%s\nHAS_USB=%s\nHAS_SLIDE_SW=%s\nHAS_EXISTING_SPA=%s\nBOARD_MODEL=%s\nOPENWRT_VER=%s\n' \
     "$IS_OPENWRT" "$ROOT_RW" "$SYSUPG_BUSY" "$MEM_KB" "$FLASH_KB" "$HAS_USB" "$HAS_SLIDE_SW" "$HAS_EXISTING_SPA" "$BOARD_MODEL" "$OPENWRT_VER"
 PROBE_EOF
-)"
+PROBE_OUT="$(cat "${PROBE_TMP}")"
 
 probe_val() {
   printf '%s\n' "$PROBE_OUT" | sed -n "s/^${1}=//p" | head -n 1
@@ -382,18 +384,23 @@ tar -C "${ROOT_DIR}/openwrt/files" -cf - "${BACKEND_FILES[@]}" | rssh 'tar -C / 
   }
 
   _PKG_UPDATED=0
+  _PKG_UPDATE_OK=0
   pkg_update_once() {
     [ "$_PKG_UPDATED" = "1" ] && return 0
     _PKG_UPDATED=1
     if [ -x /usr/bin/apk ]; then
-      apk update >/dev/null 2>&1 || true
+      apk update >/dev/null 2>&1 && _PKG_UPDATE_OK=1 || _PKG_UPDATE_OK=0
     elif [ -x /bin/opkg ]; then
-      opkg update >/dev/null 2>&1 || true
+      opkg update >/dev/null 2>&1 && _PKG_UPDATE_OK=1 || _PKG_UPDATE_OK=0
+    fi
+    if [ "$_PKG_UPDATE_OK" != "1" ]; then
+      echo "==> Package repo unreachable right now — skipping optional package downloads cleanly."
     fi
   }
 
   pkg_install() {
     pkg_update_once
+    [ "$_PKG_UPDATE_OK" = "1" ] || return 1
     if [ -x /usr/bin/apk ]; then
       apk add "$@"
     elif [ -x /bin/opkg ]; then

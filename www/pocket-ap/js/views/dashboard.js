@@ -511,7 +511,9 @@ export const dashboardView = {
                   : r.apState === 'desync'
                     ? 'DESYNC (AP Down)'
                     : r.staOnRadio?.enabled
-                      ? `STA Only (Ch ${esc(r.staOnRadio.channel || r.liveChannel)})`
+                      ? (r.staOnRadio.associated
+                        ? `STA Only (Ch ${esc(r.staOnRadio.channel || r.liveChannel)})`
+                        : 'STA Disconnected')
                       : 'OFF';
               return `${esc(r.bandShort)}: <strong>${st}</strong>`;
             }).join(' · ')}

@@ -87,8 +87,13 @@ do_wifi() {
 		DIS="1"
 	fi
 
-	# Toggle AP wifi-iface sections (leave STA repeater interfaces untouched;
-	# when turning ON, do not force-enable disabled Guest or Alt SSIDs)
+	# Toggle AP wifi-iface sections (leave active/associated STA repeater interfaces untouched;
+	# when turning ON while wired/USB WAN holds the default route, disable any unassociated stale STA
+	# so it does not deadlock hostapd on that radio; do not force-enable disabled Guest or Alt SSIDs)
+	WIRED_WAN_UP=0
+	if ip -4 route show default 2>/dev/null | grep -qE 'dev (eth|wan|usb|en)'; then
+		WIRED_WAN_UP=1
+	fi
 	for sec in $(uci -q show wireless | sed -nE 's/^wireless\.([^.=]+)=wifi-iface$/\1/p'); do
 		MODE="$(uci -q get "wireless.${sec}.mode" || echo 'ap')"
 		if [ "$MODE" = "ap" ]; then
@@ -98,6 +103,19 @@ do_wifi() {
 				esac
 			fi
 			uci -q set "wireless.${sec}.disabled=$DIS"
+		elif [ "$MODE" = "sta" ] && [ "$WANT" = "on" ] && [ "$WIRED_WAN_UP" = "1" ]; then
+			STA_DIS="$(uci -q get "wireless.${sec}.disabled" || echo '0')"
+			if [ "$STA_DIS" != "1" ]; then
+				STA_CAR=0
+				for _sif in /sys/class/net/*-sta*; do
+					[ -r "${_sif}/carrier" ] || continue
+					[ "$(cat "${_sif}/carrier" 2>/dev/null || echo 0)" = "1" ] && STA_CAR=1
+				done
+				if [ "$STA_CAR" = "0" ]; then
+					uci -q set "wireless.${sec}.disabled=1"
+					logger -t pocket-ap-switch "Disabled unassociated STA (${sec}) while turning Hotspot Wi-Fi ON with wired WAN active"
+				fi
+			fi
 		fi
 	done
 

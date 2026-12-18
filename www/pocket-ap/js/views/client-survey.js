@@ -453,7 +453,9 @@ export const clientSurveyView = {
               const roleBadge = isAp
                 ? `<span class="pill warn">Hotspot AP · ${esc(rad.ssid || 'Active')} (${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'})</span>`
                 : isSta
-                  ? `<span class="pill info">Wi-Fi Client · ${esc(rad.staOnRadio.ssid || 'Active')}</span>`
+                  ? (rad.staOnRadio.associated
+                    ? `<span class="pill info">Wi-Fi Client · ${esc(rad.staOnRadio.ssid || 'Active')}</span>`
+                    : `<span class="pill warn">Wi-Fi Client · Disconnected</span>`)
                   : `<span class="pill good">Idle · Full-Band Hop</span>`;
               const behaviorNote = isAp
                 ? `Your Hotspot band (Ch ${esc(rad.liveChannel)}). Unchecked by default to keep Wi-Fi smooth — if checked, rolls across open channels via short off-channel passive dwells.`

@@ -6,7 +6,7 @@ import {
   saveHotspotRadio, toggleRadioPower, mirrorDualBandHotspot,
   setBridgedApMode, syncApSta, surveyRadioChannels,
   saveGuestNetwork, removeGuestNetwork, saveAltSsid, removeAltSsid,
-  set6gRegdbUnlock
+  set6gRegdbUnlock, disconnectWifiRepeater
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -399,7 +399,11 @@ export const hotspotView = {
         };
       }
       if (rad.runtimeUp) return { cls: 'good', text: `LIVE • ${rad.activeIfname}` };
-      if (rad.staOnRadio?.enabled) return { cls: 'info', text: 'AP OFF • STA Active' };
+      if (rad.staOnRadio?.enabled) {
+        return rad.staOnRadio.associated
+          ? { cls: 'info', text: 'AP OFF • STA Active' }
+          : { cls: 'warn', text: 'AP OFF • STA Disconnected' };
+      }
       return { cls: '', text: 'OFF' };
     };
 
@@ -455,8 +459,8 @@ export const hotspotView = {
                     Ch ${esc(rad.liveChannel)} • ${esc(widthLabel)}${rad.htmode ? ` (${esc(rad.htmode)})` : ''} • ${rad.clientCount} client${rad.clientCount === 1 ? '' : 's'}${rad.activeSsidCount > 1 ? ` • ${rad.activeSsidCount}/3 SSIDs` : ''}
                   </div>
                   ${rad.staOnRadio?.enabled ? `
-                    <div class="hint" style="color:${rad.sharedApSta ? 'var(--warn)' : 'var(--accent)'}; margin-top:2px;">
-                      Wi-Fi Client on this radio: <strong>${esc(rad.staOnRadio.ssid || 'Repeater')}</strong>${rad.staOnRadio.channel ? ` (Ch ${esc(rad.staOnRadio.channel)}${rad.staOnRadio.widthMhz ? ` • ${rad.staOnRadio.widthMhz} MHz` : ''})` : ''}
+                    <div class="hint" style="color:${!rad.staOnRadio.associated || rad.sharedApSta ? 'var(--warn)' : 'var(--accent)'}; margin-top:2px;">
+                      Wi-Fi Client on this radio: <strong>${esc(rad.staOnRadio.ssid || 'Repeater')}</strong>${rad.staOnRadio.associated ? (rad.staOnRadio.channel ? ` (Ch ${esc(rad.staOnRadio.channel)}${rad.staOnRadio.widthMhz ? ` • ${rad.staOnRadio.widthMhz} MHz` : ''})` : '') : ' (Disconnected — blocks AP)'}
                     </div>
                   ` : ''}
                   ${!rad.inSync && rad.apState !== 'desync' ? `
@@ -480,22 +484,31 @@ export const hotspotView = {
       </div>
 
       ${showConcurrencyBanner ? `
-        <div class="banner ${r.apState === 'desync' || r.widthConflict || r.dfsConflict ? 'warn' : 'info'}" style="margin-bottom:4px;">
+        <div class="banner ${!r.staOnRadio.associated || r.apState === 'desync' || r.widthConflict || r.dfsConflict ? 'warn' : 'info'}" style="margin-bottom:4px;">
           ${icon('alert')}
           <div style="flex:1;">
-            <strong>${r.sharedApSta ? 'Shared-Radio AP+STA Active' : 'Wi-Fi Client Active on This Radio'} (${esc(r.bandLabel)} / <code>${esc(r.id)}</code>):</strong>
-            Upstream <strong>${esc(r.staOnRadio.ssid || 'Wi-Fi Client')}</strong> is using this radio${r.staOnRadio.channel ? ` on <strong>Ch ${esc(r.staOnRadio.channel)}</strong>` : ''}${r.staOnRadio.widthMhz ? ` (<strong>${r.staOnRadio.widthMhz} MHz</strong>)` : ''}.
-            ${r.sharedApSta ? `
-              Single-radio hardware locks both AP and Client to the same channel and compatible width — Pocket-AP auto-aligns these on save, and the AP pauses whenever the upstream client scans or disconnects.
+            ${!r.staOnRadio.associated ? `
+              <strong>Disconnected Wi-Fi Client Blocking This Radio (${esc(r.bandLabel)} / <code>${esc(r.id)}</code>):</strong>
+              Saved Wi-Fi Client <strong>${esc(r.staOnRadio.ssid || 'Wi-Fi Client')}</strong> is still enabled but <strong>not connected</strong>.
+              On OpenWrt, an unassociated Wi-Fi Client keeps the radio scanning and prevents the AP on this band from broadcasting${snap.uplinks?.ethernet?.up || snap.uplinks?.tethering?.up ? ' — even when Ethernet / USB WAN is online' : ''}.
+              Disable it to free <code>${esc(r.id)}</code> for full AP broadcasting.
             ` : `
-              Disabling the AP here keeps <code>${esc(r.id)}</code> powered on for your Wi-Fi Client.
+              <strong>${r.sharedApSta ? 'Shared-Radio AP+STA Active' : 'Wi-Fi Client Active on This Radio'} (${esc(r.bandLabel)} / <code>${esc(r.id)}</code>):</strong>
+              Upstream <strong>${esc(r.staOnRadio.ssid || 'Wi-Fi Client')}</strong> is using this radio${r.staOnRadio.channel ? ` on <strong>Ch ${esc(r.staOnRadio.channel)}</strong>` : ''}${r.staOnRadio.widthMhz ? ` (<strong>${r.staOnRadio.widthMhz} MHz</strong>)` : ''}.
+              ${r.sharedApSta ? `
+                Single-radio hardware locks both AP and Client to the same channel and compatible width — Pocket-AP auto-aligns these on save, and the AP pauses whenever the upstream client scans or disconnects.
+              ` : `
+                Disabling the AP here keeps <code>${esc(r.id)}</code> powered on for your Wi-Fi Client.
+              `}
+              ${r.widthConflict ? `<div style="margin-top:4px; color:var(--crit);"><strong>Channel Width Mismatch:</strong> Configured <code>${esc(r.htmode)}</code> is wider than the upstream AP (${r.staOnRadio.widthMhz} MHz), which can break AP+STA concurrency. Click <strong>Auto-Sync AP+STA</strong> to align.</div>` : ''}
+              ${r.dfsConflict ? `<div style="margin-top:4px; color:var(--warn);"><strong>DFS Channel (${esc(r.staOnRadio.channel)}):</strong> Upstream AP is on a radar-protected 5 GHz DFS channel; same-radio AP hosting may be unstable.</div>` : ''}
+              ${r.apState === 'desync' ? `<div style="margin-top:4px; color:var(--crit);"><strong>AP Link Down (Desync):</strong> Wi-Fi Client is connected, but <code>${esc(r.activeIfname)}</code> has no carrier. Click <strong>Auto-Sync AP+STA</strong> to recover.</div>` : ''}
+              ${otherRadios.length > 0 ? `<div class="hint" style="margin-top:4px;">Tip: For maximum throughput and zero AP interruptions, run your Hotspot on <strong>${esc(otherRadios[0].bandLabel)}</strong> (<code>${esc(otherRadios[0].id)}</code>) while Wi-Fi Client uses <strong>${esc(r.bandLabel)}</strong> (Cross-Band Mode).</div>` : ''}
             `}
-            ${r.widthConflict ? `<div style="margin-top:4px; color:var(--crit);"><strong>Channel Width Mismatch:</strong> Configured <code>${esc(r.htmode)}</code> is wider than the upstream AP (${r.staOnRadio.widthMhz} MHz), which can break AP+STA concurrency. Click <strong>Auto-Sync AP+STA</strong> to align.</div>` : ''}
-            ${r.dfsConflict ? `<div style="margin-top:4px; color:var(--warn);"><strong>DFS Channel (${esc(r.staOnRadio.channel)}):</strong> Upstream AP is on a radar-protected 5 GHz DFS channel; same-radio AP hosting may be unstable.</div>` : ''}
-            ${r.apState === 'desync' ? `<div style="margin-top:4px; color:var(--crit);"><strong>AP Link Down (Desync):</strong> Wi-Fi Client is connected, but <code>${esc(r.activeIfname)}</code> has no carrier. Click <strong>Auto-Sync AP+STA</strong> to recover.</div>` : ''}
-            ${otherRadios.length > 0 ? `<div class="hint" style="margin-top:4px;">Tip: For maximum throughput and zero AP interruptions, run your Hotspot on <strong>${esc(otherRadios[0].bandLabel)}</strong> (<code>${esc(otherRadios[0].id)}</code>) while Wi-Fi Client uses <strong>${esc(r.bandLabel)}</strong> (Cross-Band Mode).</div>` : ''}
           </div>
-          ${needsSyncBtn ? `
+          ${!r.staOnRadio.associated && r.staOnRadio.sectionId ? `
+            <button type="button" class="btn btn-sm btn-primary" id="btn-hs-disable-stale-sta" data-sta-sec="${esc(r.staOnRadio.sectionId)}" data-sta-ssid="${esc(r.staOnRadio.ssid || 'Wi-Fi Client')}">Disable Wi-Fi Client</button>
+          ` : needsSyncBtn ? `
             <button type="button" class="btn btn-sm btn-primary" id="btn-hs-resync" data-resync-radio="${esc(r.id)}">Auto-Sync AP+STA</button>
           ` : ''}
         </div>
@@ -964,7 +977,10 @@ export const hotspotView = {
         btn.textContent = enable ? 'Starting…' : 'Stopping…';
         try {
           const info = await toggleRadioPower(target, enable);
-          if (info?.keptRadioForSta) {
+          if (info?.disabledStaleSta?.length) {
+            const names = info.disabledStaleSta.map((x) => x.ssid).join(', ');
+            pushToast(`Auto-disabled disconnected Wi-Fi Client (${names}) since wired WAN is active so ${target.bandLabel} AP can broadcast.`, 'info', 6500);
+          } else if (info?.keptRadioForSta) {
             pushToast(`Stopped ${target.bandLabel} AP (kept ${target.id} active for Wi-Fi Client).`, 'info', 5500);
           } else if (info?.adjustedChannel || info?.adjustedHtmode) {
             const bits = [
@@ -1034,6 +1050,10 @@ export const hotspotView = {
           isolate: f.isolate.checked,
           hidden: f.hidden.checked
         });
+        if (res?.disabledStaleSta?.length) {
+          const names = res.disabledStaleSta.map((x) => `${x.ssid} (${x.bandLabel})`).join(', ');
+          pushToast(`Auto-disabled disconnected Wi-Fi Client ${names} since wired WAN is active.`, 'info', 6500);
+        }
         openRollback(
           res.enabled ? `Enable Isolated Guest Network (${f.ssid.value.trim()})` : 'Disable Isolated Guest Network',
           90
@@ -1080,6 +1100,10 @@ export const hotspotView = {
           isolate: f.isolate.checked,
           hidden: f.hidden.checked
         });
+        if (res?.disabledStaleSta?.length) {
+          const names = res.disabledStaleSta.map((x) => `${x.ssid} (${x.bandLabel})`).join(', ');
+          pushToast(`Auto-disabled disconnected Wi-Fi Client ${names} since wired WAN is active.`, 'info', 6500);
+        }
         openRollback(
           res.enabled ? `Enable Alt LAN SSID (${f.ssid.value.trim()})` : 'Disable Alt LAN SSID',
           90
@@ -1126,12 +1150,38 @@ export const hotspotView = {
       btn.disabled = true;
       btn.textContent = 'Mirroring…';
       try {
-        await mirrorDualBandHotspot(r, radios);
+        const res = await mirrorDualBandHotspot(r, radios);
+        const disabledList = res?.disabledStaleSta || [];
+        if (disabledList.length) {
+          const names = disabledList.map((x) => `${x.ssid} (${x.bandLabel})`).join(', ');
+          pushToast(`Auto-disabled disconnected Wi-Fi Client ${names} so all mirrored AP bands can broadcast.`, 'info', 7000);
+        }
+        if (res?.skipped6gNoIr?.length) {
+          pushToast(`Skipped 6 GHz (${res.skipped6gNoIr.join(', ')}) because regulatory NO-IR is active — enable 6 GHz Unlock first.`, 'warn', 7000);
+        }
         openRollback(`Mirror ${r.ssid} across all Wi-Fi bands`, 90);
         setTimeout(refresh, 2000);
       } catch (err) {
         pushToast(err.message, 'crit');
         btn.disabled = false;
+        btn.textContent = `Mirror ${r.bandShort} Settings to All Bands`;
+      }
+    });
+
+    container.querySelector('#btn-hs-disable-stale-sta')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const secId = btn.dataset.staSec;
+      const ssid = btn.dataset.staSsid || 'Wi-Fi Client';
+      btn.disabled = true;
+      btn.textContent = 'Disabling…';
+      try {
+        await disconnectWifiRepeater(secId, false);
+        openRollback(`Disable disconnected Wi-Fi Client (${ssid})`, 90);
+        setTimeout(refresh, 2000);
+      } catch (err) {
+        pushToast(err.message || 'Failed to disable Wi-Fi Client.', 'crit');
+        btn.disabled = false;
+        btn.textContent = 'Disable Wi-Fi Client';
       }
     });
 
@@ -1233,7 +1283,10 @@ export const hotspotView = {
           roaming: f.roaming.checked
         });
         delete pendingChannelPick[r.id];
-        if (info?.keptRadioForSta) {
+        if (info?.disabledStaleSta?.length) {
+          const names = info.disabledStaleSta.map((x) => x.ssid).join(', ');
+          pushToast(`Auto-disabled disconnected Wi-Fi Client (${names}) since wired WAN is active so ${r.bandLabel} AP can broadcast.`, 'info', 6500);
+        } else if (info?.keptRadioForSta) {
           pushToast(`Disabled ${r.bandLabel} AP while keeping ${r.id} up for Wi-Fi Client.`, 'info', 5500);
         } else if (info?.adjustedFor160) {
           pushToast(`Switched ${r.id} to Channel ${info.adjustedChannel} for 160 MHz (US/FCC Ch 149–165 max out at 80 MHz).`, 'info', 7000);
