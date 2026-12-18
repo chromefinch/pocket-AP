@@ -82,3 +82,7 @@ bash ./scripts/uninstall.sh 192.168.1.1 root
 ## Documentation
 
 See [`theory.md`](./theory.md) for architecture details, OpenWrt 25.12 / `mt76` implementation notes, and the feature roadmap.
+
+## License
+
+Released under the [MIT License](./LICENSE). Bundled OpenSpeedTest assets in `www/speedtest/` are also MIT licensed (see [`www/speedtest/License.md`](./www/speedtest/License.md)).
