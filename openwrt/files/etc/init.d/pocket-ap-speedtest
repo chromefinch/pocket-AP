@@ -9,12 +9,39 @@ STOP=10
 PAYLOAD_DIR="/tmp/pocket-ap-speedtest"
 PAYLOAD_FILE="$PAYLOAD_DIR/downloading"
 LINK_PATH="/www/speedtest/downloading"
-TARGET_BYTES=31457280
+
+calc_target_mb() {
+	MEM_KB="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+	TMP_KB="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 { print $4 }')"
+	case "$MEM_KB" in ''|*[!0-9]*) MEM_KB=0 ;; esac
+	case "$TMP_KB" in ''|*[!0-9]*) TMP_KB=0 ;; esac
+
+	if [ "$MEM_KB" -ge 320000 ]; then
+		MB=30
+	elif [ "$MEM_KB" -ge 160000 ]; then
+		MB=16
+	elif [ "$MEM_KB" -ge 90000 ]; then
+		MB=8
+	else
+		MB=4
+	fi
+
+	# Never consume more than half of /tmp free space
+	if [ "$TMP_KB" -gt 0 ]; then
+		MAX_MB=$((TMP_KB / 2048))
+		[ "$MAX_MB" -lt 2 ] && MAX_MB=2
+		[ "$MB" -gt "$MAX_MB" ] && MB="$MAX_MB"
+	fi
+	echo "$MB"
+}
 
 start() {
 	mkdir -p "$PAYLOAD_DIR"
 
-	# Generate 30 MiB incompressible payload in RAM by repeating one 1 MiB random chunk 30x
+	TARGET_MB="$(calc_target_mb)"
+	TARGET_BYTES=$((TARGET_MB * 1048576))
+
+	# Generate incompressible payload in RAM by repeating one 1 MiB random chunk
 	CUR_SIZE=0
 	if [ -f "$PAYLOAD_FILE" ]; then
 		CUR_SIZE="$(wc -c < "$PAYLOAD_FILE" 2>/dev/null || echo 0)"
@@ -25,7 +52,7 @@ start() {
 		dd if=/dev/urandom of="$SEED" bs=1048576 count=1 2>/dev/null || dd if=/dev/zero of="$SEED" bs=1048576 count=1 2>/dev/null
 		: > "$TMP"
 		i=0
-		while [ "$i" -lt 30 ]; do
+		while [ "$i" -lt "$TARGET_MB" ]; do
 			cat "$SEED" >> "$TMP"
 			i=$((i + 1))
 		done

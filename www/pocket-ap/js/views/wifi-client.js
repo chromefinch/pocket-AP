@@ -116,7 +116,7 @@ export const wifiClientView = {
             <div class="grid-2" style="margin-bottom:14px;">
               <div class="kv-box">
                 <div class="kv-row"><span class="kv-k">Upstream SSID</span><span class="kv-v" data-sta-ssid>${esc(sta.ssid || '—')}</span></div>
-                <div class="kv-row"><span class="kv-k">Radio / Channel</span><span class="kv-v" data-sta-radio>${esc(sta.device || '—')} ${sta.bandLabel ? `(${esc(sta.bandLabel)})` : ''} ${sta.channel ? `• Ch ${esc(sta.channel)}` : ''}${sta.widthMhz ? ` • ${sta.widthMhz} MHz` : ''}${sta.isDfs ? ' <span class="pill warn" style="margin-left:4px;">DFS</span>' : ''}</span></div>
+                <div class="kv-row"><span class="kv-k">Radio / Channel</span><span class="kv-v" data-sta-radio>${esc(sta.device || '—')}${radioById.get(sta.device)?.busType ? ` [${esc(radioById.get(sta.device).busType)}]` : ''} ${sta.bandLabel ? `(${esc(sta.bandLabel)})` : ''} ${sta.channel ? `• Ch ${esc(sta.channel)}` : ''}${sta.widthMhz ? ` • ${sta.widthMhz} MHz` : ''}${sta.isDfs ? ' <span class="pill warn" style="margin-left:4px;">DFS</span>' : ''}</span></div>
                 <div class="kv-row"><span class="kv-k">Signal / Mode</span><span class="kv-v" data-sta-signal>${sta.signal ? `${renderSignalBars(sta.signal)} ${sta.signal} dBm` : '—'} ${sta.crossBandOptimal ? '<span class="pill good" style="margin-left:6px;">Cross-Band</span>' : sta.sharedWithAp ? `<span class="pill ${staNeedsSync || sta.isDfs ? 'warn' : 'info'}" style="margin-left:6px;">Shared AP+STA</span>` : ''}</span></div>
               </div>
               <div class="kv-box">
@@ -239,7 +239,7 @@ export const wifiClientView = {
                       </div>
 
                       <div class="wifi-meta-grid">
-                        <div class="wifi-meta-k">Band / Ch</div><div>${esc(n.bandLabel)} • Ch ${esc(n.channel)}${n.isDfs ? ' (DFS)' : ''}</div>
+                        <div class="wifi-meta-k">Band / Ch</div><div>${esc(n.bandLabel)}${radioById.get(n.radioId)?.busType ? ` (${esc(radioById.get(n.radioId).busType)})` : ''} • Ch ${esc(n.channel)}${n.isDfs ? ' (DFS)' : ''}</div>
                         <div class="wifi-meta-k">Width</div><div>${n.widthMhz ? `${n.widthMhz} MHz` : '20 MHz'}</div>
                         <div class="wifi-meta-k">RSSI</div><div>${renderSignalBars(n.signal)} <span class="mono">${n.signal} dBm</span></div>
                         <div class="wifi-meta-k">Security</div><div>${n.locked ? esc(n.encDesc) : 'Open'}</div>

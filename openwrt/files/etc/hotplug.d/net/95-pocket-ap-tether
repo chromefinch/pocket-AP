@@ -2,7 +2,7 @@
 # Pocket-AP Plug-and-Play USB Smartphone Tethering hotplug hook (iOS ipheth + Android RNDIS/NCM/CDC)
 [ -n "${INTERFACE:-}" ] || exit 0
 case "$INTERFACE" in
-	lo|eth0|eth1|br-*|phy*|wg*|tailscale*) exit 0 ;;
+	lo|br-*|phy*|wlan*|wg*|tailscale*|wan|lan[0-9]*) exit 0 ;;
 esac
 [ -x /usr/libexec/pocket-ap-tether ] || exit 0
 

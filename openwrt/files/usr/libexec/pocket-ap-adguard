@@ -10,10 +10,27 @@ set -u
 
 AGH_CONF="/etc/adguardhome/adguardhome.yaml"
 AGH_WORK_DIR="/etc/adguardhome/work"
-# Go's GOMEMLIMIT expects bytes (OpenWrt init passes memlimit verbatim to GOMEMLIMIT)
-AGH_MEMLIMIT_BYTES="134217728"
+# Scale Go's GOMEMLIMIT (bytes) to total device RAM so 256 MB routers never OOM-kill dnsmasq/uhttpd
+calc_agh_memlimit_bytes() {
+	_mk="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null || echo 0)"
+	case "$_mk" in ''|*[!0-9]*) _mk=0 ;; esac
+	if [ "$_mk" -ge 450000 ]; then
+		echo "134217728"
+	elif [ "$_mk" -ge 220000 ]; then
+		echo "83886080"
+	else
+		echo "50331648"
+	fi
+}
+AGH_MEMLIMIT_BYTES="$(calc_agh_memlimit_bytes)"
 AGH_DNS_ADDR="127.0.0.1#5353"
 PORTAL_STATE="/tmp/pocket-ap-portal.state"
+
+has_safe_flash_for_filters() {
+	_fk="$(df -Pk / 2>/dev/null | awk 'NR==2 { print $4 }')"
+	case "$_fk" in ''|*[!0-9]*) _fk=0 ;; esac
+	[ "$_fk" -ge 6144 ]
+}
 
 agh_listening() {
 	uclient-fetch -q -T 2 -O /dev/null "http://127.0.0.1:3000/control/status" 2>/dev/null
@@ -280,6 +297,7 @@ cmd_refresh_if_empty() {
 	[ -x /usr/bin/AdGuardHome ] || return 0
 	agh_listening || return 0
 	has_filter_files && return 0
+	has_safe_flash_for_filters || return 0
 	uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
 }
 
@@ -316,8 +334,10 @@ cmd_setup() {
 	if wait_for_agh; then
 		enable_dnsmasq_forward
 		if [ "$fresh_cfg" = "1" ] || ! has_filter_files; then
-			# Populate filter lists on fresh install or when filter dir is empty (best-effort)
-			uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
+			# Populate filter lists on fresh install or when filter dir is empty (best-effort, flash-guarded)
+			if has_safe_flash_for_filters; then
+				uclient-fetch -q -T 30 --post-data='{"whitelist":false}' --header='Content-Type: application/json' -O /dev/null "http://127.0.0.1:3000/control/filtering/refresh" 2>/dev/null || true
+			fi
 		fi
 		echo '{"ok":true,"running":true,"dns_forwarded":true}'
 		return 0

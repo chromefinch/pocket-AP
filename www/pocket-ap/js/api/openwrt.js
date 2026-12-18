@@ -22,6 +22,16 @@ function computeCpuPct(sample) {
   return Math.round(Math.min(100, Math.max(0, pct)));
 }
 
+function classifyRadioBus(path) {
+  const p = String(path || '');
+  if (!p) return 'Built-in';
+  // Check USB first because SBCs like Raspberry Pi 5 attach xHCI USB controllers behind a PCIe bridge!
+  if (/(?:\/usb\d|\.usb\/|xhci|ehci|ohci|uhci)/i.test(p)) return 'USB';
+  if (/(?:\/mmc|mmc_host|wmac|\.wifi$|\/soc\/)/i.test(p)) return 'Built-in';
+  if (/(?:pcie|pci\d)/i.test(p)) return 'PCIe';
+  return 'Built-in';
+}
+
 function normBand(devCfg, liveRadio) {
   const b = String(devCfg?.band ?? liveRadio?.config?.band ?? '').toLowerCase();
   if (b.includes('6')) return { key: '6', label: '6 GHz', short: '6G' };
@@ -44,7 +54,7 @@ function uciEncFromScan(enc) {
 }
 
 export function validateWifiKey(encryption, key) {
-  if (!encryption || encryption === 'none') return '';
+  if (!encryption || encryption === 'none' || encryption === 'owe') return '';
   if (!key || key.length < 8) return 'Wi-Fi passphrase must be at least 8 characters.';
   if (key.length > 63) return 'Wi-Fi passphrase must be at most 63 characters.';
   return '';
@@ -258,6 +268,7 @@ export async function fetchSnapshot() {
 
   // Collect live AP ifnames so we can query associated clients via hostapd / iwinfo
   const apstaIfaces = telemetry?.apsta?.interfaces ?? {};
+  const phyCapsMap = telemetry?.phy_caps ?? {};
   const liveApIfaces = [];
   const radios = uciDevices.map((dev) => {
     const live = liveWireless?.[dev.id] ?? {};
@@ -343,11 +354,21 @@ export async function fetchSnapshot() {
       });
     }
 
+    const phyName = live.iwinfo?.phy || '';
+    const phyCap = (phyName && phyCapsMap[phyName]) ? phyCapsMap[phyName] : null;
+    const supportedBands = Array.isArray(phyCap?.bands) && phyCap.bands.length ? phyCap.bands : [band.key];
+
     return {
       id: dev.id,
+      phyName,
+      busType: classifyRadioBus(dev.path || live.config?.path),
       band: band.key,
       bandLabel: band.label,
       bandShort: band.short,
+      supportedBands,
+      supports6g: !!phyCap?.supports_6g || band.key === '6',
+      band6NoIr: !!phyCap?.band6_no_ir,
+      maxApCount: Number(phyCap?.max_ap || 0) || null,
       channel: cfgChannel,
       liveChannel: apIw?.channel ?? liveAp?.iwinfo?.channel ?? staChannel ?? live.config?.channel ?? dev.channel ?? '—',
       htmode: cfgHtmode,
@@ -771,10 +792,19 @@ export async function fetchSnapshot() {
     },
     radios,
     extraSsids,
+    regdb6g: telemetry?.regdb_6g ?? {
+      supported: radios.some((r) => r.supports6g),
+      country: 'US',
+      persist_enabled: false,
+      backup_exists: false,
+      phy_has_no_ir: radios.some((r) => r.band6NoIr),
+      unlocked: radios.some((r) => r.supports6g && !r.band6NoIr)
+    },
     hotspotSummary: {
       anyApRuntimeUp,
       anyApConfigEnabled,
       anyApOutOfSync,
+      band6Up: radios.some((r) => r.band === '6' && r.runtimeUp),
       band5Up,
       band24Up,
       bridgedAp,
@@ -912,7 +942,21 @@ function radioHasOtherEnabledIfaceInUci(wUci, radioId, excludeIfaceId = '') {
 }
 
 export async function saveHotspotRadio(radio, form) {
-  const keyErr = validateWifiKey(form.encryption, form.key);
+  const targetBandKey = form.band === '6' || form.band === '6g'
+    ? '6'
+    : form.band === '5' || form.band === '5g'
+      ? '5'
+      : form.band === '24' || form.band === '2g'
+        ? '24'
+        : radio.band;
+  const targetUciBand = targetBandKey === '6' ? '6g' : targetBandKey === '5' ? '5g' : '2g';
+
+  let encryption = form.encryption || (targetBandKey === '6' ? 'sae' : 'sae-mixed');
+  if (targetBandKey === '6') {
+    if (encryption === 'none') encryption = 'owe';
+    else if (encryption !== 'sae' && encryption !== 'owe') encryption = 'sae';
+  }
+  const keyErr = validateWifiKey(encryption, form.key);
   if (keyErr) throw new Error(keyErr);
 
   const [wUciRaw, liveWireless] = await Promise.all([
@@ -924,6 +968,9 @@ export async function saveHotspotRadio(radio, form) {
   const radioHasOtherActiveIface = radioHasOtherEnabledIfaceInUci(wUci, radio.id, radio.ifaceId || `default_${radio.id}`);
 
   const enabled = !!form.enabled;
+  if (enabled && targetBandKey === '6' && radio.band6NoIr) {
+    throw new Error('6 GHz channels are currently blocked by regulatory NO-IR. Enable "6 GHz Regulatory Unlock" first, then click Save & Apply.');
+  }
   // CRITICAL: Never disable the physical radio while an enabled STA, Guest AP, or Alt AP is using it!
   const devDisabled = (!enabled && !radioHasEnabledSta && !radioHasOtherActiveIface) ? '1' : '0';
 
@@ -940,13 +987,43 @@ export async function saveHotspotRadio(radio, form) {
     if (fb) {
       country = fb;
       inheritedCountry = fb;
+    } else if (targetBandKey === '6') {
+      country = 'US';
+      inheritedCountry = 'US';
+    }
+  }
+
+  // 6 GHz (Wi-Fi 6E) channel & HE-only guard
+  if (targetBandKey === '6') {
+    if (channel !== 'auto') {
+      const chNum = Number(channel);
+      if (!Number.isFinite(chNum) || chNum < 1 || chNum > 233 || (chNum - 1) % 4 !== 0) {
+        channel = '37'; // Preferred Scanning Channel (6135 MHz)
+        adjustedChannel = '37';
+      }
+    }
+    if (!/^E?HE(20|40|80|160|320)$/.test(String(htmode || ''))) {
+      htmode = (radio.supportedHtmodes || []).includes('HE160') ? 'HE160' : 'HE80';
+      adjustedHtmode = htmode;
+    }
+  } else if (targetBandKey === '24' && channel !== 'auto') {
+    const chNum = Number(channel);
+    if (!Number.isFinite(chNum) || chNum < 1 || chNum > 14) {
+      channel = 'auto';
+      adjustedChannel = 'auto';
+    }
+  } else if (targetBandKey === '5' && channel !== 'auto') {
+    const chNum = Number(channel);
+    if (!Number.isFinite(chNum) || chNum < 36 || chNum > 165) {
+      channel = '36';
+      adjustedChannel = '36';
     }
   }
 
   // 5 GHz regulatory width guard: UNII-3 (Ch 149-161) is max 80 MHz, Ch 165 is 20 MHz only.
   // If user explicitly requests 160 MHz while on Ch 149-165, move to Ch 36 (160 MHz UNII-1+2A)
   // so hostapd starts cleanly instead of rejecting the config.
-  if (enabled && !radioHasEnabledSta && radio.band === '5' && channel !== 'auto') {
+  if (enabled && !radioHasEnabledSta && targetBandKey === '5' && channel !== 'auto') {
     const chNum = Number(channel);
     const reqW = htmodeWidthMhz(htmode);
     if (reqW >= 160 && Number.isFinite(chNum) && chNum >= 149) {
@@ -957,7 +1034,7 @@ export async function saveHotspotRadio(radio, form) {
       const supported = radio.supportedHtmodes?.length
         ? radio.supportedHtmodes
         : (liveWireless?.[radio.id]?.iwinfo?.htmodes ?? []);
-      const safeHt = pickCompatibleHtmode(htmode, supported, radio.band, 20, chNum);
+      const safeHt = pickCompatibleHtmode(htmode, supported, targetBandKey, 20, chNum);
       if (safeHt && safeHt !== htmode) {
         htmode = safeHt;
         adjustedHtmode = safeHt;
@@ -978,7 +1055,7 @@ export async function saveHotspotRadio(radio, form) {
       adjustedChannel = channel;
     }
     if (liveStaW) {
-      const safeHt = pickCompatibleHtmode(htmode, supported, radio.band, liveStaW, liveStaCh || channel);
+      const safeHt = pickCompatibleHtmode(htmode, supported, targetBandKey, liveStaW, liveStaCh || channel);
       if (htmodeWidthMhz(htmode) > htmodeWidthMhz(safeHt)) {
         htmode = safeHt;
         adjustedHtmode = safeHt;
@@ -988,6 +1065,7 @@ export async function saveHotspotRadio(radio, form) {
 
   const devPatch = {
     disabled: devDisabled,
+    band: targetUciBand,
     channel,
     htmode
   };
@@ -1006,26 +1084,31 @@ export async function saveHotspotRadio(radio, form) {
     network: radio.network || 'lan',
     disabled: enabled ? '0' : '1',
     ssid: form.ssid.trim() || 'Pocket-AP',
-    encryption: form.encryption || 'sae-mixed',
-    key: form.encryption === 'none' ? '' : form.key,
+    encryption,
+    key: (encryption === 'none' || encryption === 'owe') ? '' : form.key,
     hidden: form.hidden ? '1' : '0',
     isolate: form.isolate ? '1' : '0',
     wmm: form.wmm ? '1' : '0',
     ieee80211r: form.roaming ? '1' : '0'
   };
+  if (targetBandKey === '6') {
+    ifaceValues.ieee80211w = '2';
+  }
 
   if (radio.ifaceId) {
     await uciSet('wireless', radio.ifaceId, ifaceValues);
+    if (targetBandKey !== '6') {
+      await uciDelete('wireless', radio.ifaceId, 'ieee80211w').catch(() => {});
+    }
   } else {
     await uciAdd('wireless', 'wifi-iface', `default_${radio.id}`, ifaceValues);
   }
 
-  // 160 MHz and DFS channels (52-144) require a mandatory 60s FCC/ETSI radar CAC check
-  // (+ ~17s if channel=auto ACS), during which the 5 GHz AP is offline. Extend the rollback
-  // timeout to 185s so clients can reconnect and confirm without timing out!
+  // 160 MHz and DFS channels (52-144) on 5 GHz require a mandatory 60s FCC/ETSI radar CAC check.
+  // 6 GHz has NO radar DFS wait!
   const needsDfsCac = !!(
     enabled &&
-    radio.band === '5' &&
+    targetBandKey === '5' &&
     (htmodeWidthMhz(htmode) >= 160 || isDfsChannel(channel))
   );
   const rollbackSec = needsDfsCac ? 180 : 90;
@@ -1047,6 +1130,10 @@ export async function saveHotspotRadio(radio, form) {
     needsDfsCac,
     rollbackSec
   };
+}
+
+export function set6gRegdbUnlock(enabled, country = 'US') {
+  return ubusCall('pocket-ap', 'regdb_6g_set', { enabled: !!enabled, country: String(country || 'US').toUpperCase() });
 }
 
 export async function toggleRadioPower(radio, enable) {

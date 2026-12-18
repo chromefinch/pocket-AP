@@ -61,13 +61,13 @@ cmd_apply() {
 		if [ "$TETHER_TTL" -gt 0 ]; then
 			TDEV="$(uci -q get network.tethering.device 2>/dev/null | tr -cd 'A-Za-z0-9._-' || true)"
 			case "$TDEV" in
-				''|eth0|eth1|eth2|eth3|br-*|usb*|phy*|wg*|lo)
-					echo "    oifname { \"usb*\", \"eth2\", \"eth3\" } ip ttl set $TETHER_TTL"
-					echo "    oifname { \"usb*\", \"eth2\", \"eth3\" } ip6 hoplimit set $TETHER_TTL"
+				''|br-*|usb*|phy*|wlan*|wg*|lo|wan|lan[0-9]*)
+					echo "    oifname \"usb*\" ip ttl set $TETHER_TTL"
+					echo "    oifname \"usb*\" ip6 hoplimit set $TETHER_TTL"
 					;;
 				*)
-					echo "    oifname { \"usb*\", \"eth2\", \"eth3\", \"$TDEV\" } ip ttl set $TETHER_TTL"
-					echo "    oifname { \"usb*\", \"eth2\", \"eth3\", \"$TDEV\" } ip6 hoplimit set $TETHER_TTL"
+					echo "    oifname { \"usb*\", \"$TDEV\" } ip ttl set $TETHER_TTL"
+					echo "    oifname { \"usb*\", \"$TDEV\" } ip6 hoplimit set $TETHER_TTL"
 					;;
 			esac
 		fi

@@ -5,7 +5,8 @@ import { renderQrSvg } from '../utils/qr.js';
 import {
   saveHotspotRadio, toggleRadioPower, mirrorDualBandHotspot,
   setBridgedApMode, syncApSta, surveyRadioChannels,
-  saveGuestNetwork, removeGuestNetwork, saveAltSsid, removeAltSsid
+  saveGuestNetwork, removeGuestNetwork, saveAltSsid, removeAltSsid,
+  set6gRegdbUnlock
 } from '../api/openwrt.js';
 import { openRollback, pushToast } from '../state/store.js';
 
@@ -16,20 +17,50 @@ const ENC_OPTIONS = [
   { v: 'none', label: 'Open (No Password)' }
 ];
 
+const ENC_OPTIONS_6G = [
+  { v: 'sae', label: 'WPA3-Personal (SAE · Required for 6 GHz)' },
+  { v: 'owe', label: 'Enhanced Open (OWE · No Password)' }
+];
+
+const PSC_6G_CHANNELS = ['37', '5', '21', '53', '69', '85', '101', '117', '133', '149', '165', '181', '197', '213'];
+
+const BAND_LABELS = {
+  '24': '2.4 GHz (Best Range / Legacy)',
+  '5':  '5 GHz (Fast · Wide Compatibility)',
+  '6':  '6 GHz (Wi-Fi 6E · Zero DFS · WPA3)'
+};
+
+function encOptionsForBand(band) {
+  return band === '6' ? ENC_OPTIONS_6G : ENC_OPTIONS;
+}
+
 function channelsForBand(band, current) {
   const list = band === '5'
     ? ['auto', '36', '40', '44', '48', '52', '56', '60', '64', '100', '104', '108', '112', '116', '120', '124', '128', '149', '153', '157', '161', '165']
     : band === '6'
-      ? ['auto', '1', '5', '9', '13', '17', '21']
+      ? ['auto', ...PSC_6G_CHANNELS]
       : ['auto', '1', '6', '11', '2', '3', '4', '5', '7', '8', '9', '10'];
-  if (current && !list.includes(String(current))) list.splice(1, 0, String(current));
+  if (current && !list.includes(String(current))) {
+    const validForBand = band === '6'
+      ? (Number(current) >= 1 && Number(current) <= 233)
+      : band === '5'
+        ? (Number(current) >= 36 && Number(current) <= 165)
+        : (Number(current) >= 1 && Number(current) <= 14);
+    if (validForBand) list.splice(1, 0, String(current));
+  }
   return list;
 }
 
 function channelRegulatoryNote(band, ch) {
-  if (band !== '5' || ch === 'auto') return '';
+  if (ch === 'auto') return '';
   const n = Number(ch);
   if (!Number.isFinite(n)) return '';
+  if (band === '6') {
+    if (ch === '37') return ' · ★ PSC (Recommended · 160 MHz)';
+    if (PSC_6G_CHANNELS.includes(String(ch))) return ' · ★ PSC (Fast Discovery)';
+    return ' · Non-PSC';
+  }
+  if (band !== '5') return '';
   if (n >= 52 && n <= 128) return ' · DFS (160 MHz OK)';
   if (n >= 132 && n <= 144) return ' · DFS';
   if (n >= 36 && n <= 48) return ' · 160 MHz uses DFS';
@@ -51,21 +82,36 @@ const HTMODE_META = {
   HT20:  { std: 'Wi-Fi 4 (802.11n)',  width: 20,  phy2x2: '~144 Mbps',   note: 'Legacy 2.4 GHz compatibility mode' }
 };
 
-function htmodeOptionLabel(m) {
+function htmodeOptionLabel(m, supportsHe = true, band = '5') {
   const info = HTMODE_META[m];
   if (!info) return m;
-  const gen = m.startsWith('HE') ? 'Wi-Fi 6' : m.startsWith('VHT') ? 'Wi-Fi 5' : m.startsWith('EHT') ? 'Wi-Fi 7' : 'Wi-Fi 4';
-  const tag = m === 'HE80' ? ' · Recommended' : m === 'HE160' ? ' · Max Speed / DFS' : '';
+  const gen = m.startsWith('HE') ? (band === '6' ? 'Wi-Fi 6E' : 'Wi-Fi 6') : m.startsWith('VHT') ? 'Wi-Fi 5' : m.startsWith('EHT') ? 'Wi-Fi 7' : 'Wi-Fi 4';
+  let tag = '';
+  if (band === '6' && m === 'HE160') tag = ' · Recommended (No DFS)';
+  else if (band !== '6' && ((supportsHe && m === 'HE80') || (!supportsHe && m === 'VHT80'))) tag = ' · Recommended';
+  else if (band !== '6' && (m === 'HE160' || m === 'VHT160')) tag = ' · Max Speed / DFS';
   return `${m} — ${gen} (${info.width} MHz, ${info.phy2x2}${tag})`;
 }
 
-function renderModeGuidanceHtml(band, htmode, channel) {
-  const info = HTMODE_META[htmode] || {
-    std: htmode?.startsWith('HE') ? 'Wi-Fi 6 (802.11ax)' : htmode?.startsWith('VHT') ? 'Wi-Fi 5 (802.11ac)' : 'Wi-Fi 4 (802.11n)',
+function renderModeGuidanceHtml(band, htmode, channel, supported = [], band6NoIr = false) {
+  const supportsHe = !supported.length || supported.some((m) => String(m).startsWith('HE'));
+  const baseInfo = HTMODE_META[htmode] || {
+    std: htmode?.startsWith('HE') ? (band === '6' ? 'Wi-Fi 6E (802.11ax 6 GHz)' : 'Wi-Fi 6 (802.11ax)') : htmode?.startsWith('VHT') ? 'Wi-Fi 5 (802.11ac)' : 'Wi-Fi 4 (802.11n)',
     width: Number((htmode || '').match(/\d+/)?.[0] || 20),
     phy2x2: '',
     note: ''
   };
+  const info = band === '6'
+    ? {
+        ...baseInfo,
+        std: 'Wi-Fi 6E (802.11ax · 6 GHz)',
+        note: '6 GHz requires WPA3-SAE or OWE and has zero DFS radar wait — HE160 on a ★ PSC channel (e.g. Ch 37) gives instant startup and fastest phone discovery.'
+      }
+    : (!supportsHe && htmode === 'VHT80')
+      ? { ...baseInfo, note: 'Recommended for 5 GHz Wi-Fi 5 (AC) — fast, stable, no DFS wait on Ch 36–48 / 149–161' }
+      : (!supportsHe && htmode === 'HT20' && band === '24')
+        ? { ...baseInfo, note: 'Recommended for 2.4 GHz — best range & lowest neighbor interference' }
+        : baseInfo;
   const chNum = channel === 'auto' ? null : Number(channel);
   const is160 = info.width >= 160;
   const isDfsCh = chNum != null && chNum >= 52 && chNum <= 144;
@@ -74,7 +120,16 @@ function renderModeGuidanceHtml(band, htmode, channel) {
   const willUseDfs = band === '5' && (is160 || isDfsCh);
 
   let warnHtml = '';
-  if (bad160Ch) {
+  if (band === '6' && band6NoIr) {
+    warnHtml = `
+      <div class="banner warn" style="margin:8px 0 0; padding:9px 11px; font-size:0.8rem;">
+        ${icon('alert')}
+        <div>
+          <strong>6 GHz Blocked by Regulatory <code>NO-IR</code>:</strong> Linux <code>wireless-regdb</code> flags US 6 GHz channels as passive-only (<code>no IR</code>), preventing MT7922/non-Intel cards from starting a 6 GHz AP. Use the <strong>6 GHz Regulatory Unlock</strong> toggle below before saving.
+        </div>
+      </div>
+    `;
+  } else if (bad160Ch) {
     warnHtml = `
       <div class="banner warn" style="margin:8px 0 0; padding:9px 11px; font-size:0.8rem;">
         ${icon('alert')}
@@ -115,11 +170,30 @@ function renderModeGuidanceHtml(band, htmode, channel) {
   `;
 }
 
-function htmodesForBand(band, current) {
-  const list = band === '5'
-    ? ['HE80', 'HE160', 'HE40', 'HE20', 'VHT80', 'VHT40', 'VHT20']
-    : ['HE20', 'HE40', 'HT20', 'HT40'];
-  if (current && !list.includes(current)) list.unshift(current);
+function htmodesForBand(band, current, supported = []) {
+  const preferredOrder = band === '6'
+    ? ['EHT320', 'EHT160', 'HE160', 'HE80', 'HE40', 'HE20']
+    : band === '5'
+      ? ['EHT160', 'EHT80', 'HE80', 'HE160', 'HE40', 'HE20', 'VHT80', 'VHT160', 'VHT40', 'VHT20', 'HT40', 'HT20']
+      : ['HE20', 'HE40', 'HT20', 'HT40'];
+  const cleanSup = Array.isArray(supported) ? supported.filter(Boolean) : [];
+  let list;
+  if (cleanSup.length) {
+    list = preferredOrder.filter((m) => cleanSup.includes(m));
+    if (band !== '6') {
+      for (const m of cleanSup) {
+        if (!list.includes(m)) list.push(m);
+      }
+    }
+    if (!list.length) list = band === '6' ? ['HE160', 'HE80', 'HE40', 'HE20'] : preferredOrder.slice(0, 4);
+  } else {
+    list = band === '6'
+      ? ['HE160', 'HE80', 'HE40', 'HE20']
+      : band === '5'
+        ? ['HE80', 'HE160', 'HE40', 'HE20', 'VHT80', 'VHT40', 'VHT20']
+        : ['HE20', 'HE40', 'HT20', 'HT40'];
+  }
+  if (current && !list.includes(current) && (band !== '6' || /^E?HE/.test(current))) list.unshift(current);
   return list;
 }
 
@@ -262,12 +336,14 @@ function renderRadioSurveyPanel(rad) {
     `;
   }
 
+  const busCls = rad.busType === 'PCIe' ? 'accent' : rad.busType === 'USB' ? 'info' : '';
   return `
     <div class="ch-survey-panel" data-survey-panel="${esc(rad.id)}">
       <div class="ch-survey-head">
         <div style="display:flex; align-items:center; gap:7px; flex-wrap:wrap;">
           <strong>${esc(rad.bandLabel)}</strong>
           <span class="mono hint">${esc(rad.id)}</span>
+          ${rad.busType ? `<span class="pill ${busCls}" style="font-size:0.68rem; padding:1px 6px;">${esc(rad.busType)}</span>` : ''}
           <span class="pill">Now: Ch ${esc(rad.liveChannel)}</span>
         </div>
         <button type="button" class="btn btn-sm" data-survey-radio="${esc(rad.id)}" ${running || !hasIface ? 'disabled' : ''}>
@@ -303,7 +379,11 @@ export const hotspotView = {
     }
 
     if (!selectedRadioId || !radios.some((r) => r.id === selectedRadioId)) {
-      selectedRadioId = radios.find((r) => r.band === '5')?.id || radios[0].id;
+      selectedRadioId =
+        radios.find((r) => r.busType === 'PCIe' && r.supports6g)?.id ||
+        radios.find((r) => r.busType === 'PCIe')?.id ||
+        radios.find((r) => r.band === '5')?.id ||
+        radios[0].id;
     }
     const r = radios.find((x) => x.id === selectedRadioId) || radios[0];
     const otherRadios = radios.filter((x) => x.id !== r.id);
@@ -347,16 +427,25 @@ export const hotspotView = {
     const guestSt = extraBadge(guest);
     const altSt = extraBadge(alt);
 
+    const busPillHtml = (rad) => {
+      if (!rad?.busType) return '';
+      const cls = rad.busType === 'PCIe' ? 'accent' : rad.busType === 'USB' ? 'info' : '';
+      return ` <span class="pill ${cls}" style="font-size:0.68rem; padding:1px 6px;">${esc(rad.busType)}</span>`;
+    };
+    const radioGridStyle = radios.length > 2
+      ? 'display:grid; grid-template-columns:repeat(auto-fit, minmax(260px, 1fr)); gap:14px; margin-bottom:4px;'
+      : 'margin-bottom:4px;';
+
     container.innerHTML = `
       <!-- Radio Overview Cards (Live Runtime vs Config Truth) -->
-      <div class="grid-2" style="margin-bottom:4px;">
+      <div class="${radios.length > 2 ? '' : 'grid-2'}" style="${radioGridStyle}">
         ${radios.map((rad) => {
           const st = statusForRadio(rad);
           const widthLabel = rad.liveWidthMhz ? `${rad.liveWidthMhz} MHz` : (rad.htmode || 'Auto');
           return `
             <div class="card" style="cursor:pointer; ${rad.id === r.id ? 'border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-soft);' : ''}" data-select-radio="${esc(rad.id)}">
               <div class="card-header">
-                <div class="card-title">${icon('hotspot')} ${esc(rad.bandLabel)} (${esc(rad.id)})</div>
+                <div class="card-title">${icon('hotspot')} ${esc(rad.bandLabel)} (${esc(rad.id)})${busPillHtml(rad)}</div>
                 <span class="pill ${st.cls}">${esc(st.text)}</span>
               </div>
               <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
@@ -412,12 +501,12 @@ export const hotspotView = {
         </div>
       ` : ''}
 
-      <!-- Dual-Band 3-Sweep Channel Utilization Survey -->
+      <!-- Multi-Band 3-Sweep Channel Utilization Survey -->
       <div class="card" id="hs-survey-card">
         <div class="card-header">
           <div class="card-title">
             ${icon('chart')} Channel Utilization Survey
-            <span class="pill">3-Sweep Multi-Pass · 2.4 GHz &amp; 5 GHz</span>
+            <span class="pill">3-Sweep Multi-Pass · ${radios.map((x) => esc(x.bandShort)).join(' / ')}</span>
           </div>
           <div style="display:flex; gap:8px; align-items:center;">
             <button type="button" class="btn btn-sm" id="hs-survey-all">
@@ -426,7 +515,7 @@ export const hotspotView = {
           </div>
         </div>
         <div class="card-body">
-          <div class="grid-2" id="hs-survey-grid">
+          <div class="${radios.length > 2 ? '' : 'grid-2'}" id="hs-survey-grid" ${radios.length > 2 ? 'style="display:grid; grid-template-columns:repeat(auto-fit, minmax(290px, 1fr)); gap:14px;"' : ''}>
             ${radios.map((rad) => renderRadioSurveyPanel(rad)).join('')}
           </div>
         </div>
@@ -439,7 +528,7 @@ export const hotspotView = {
       <!-- Selected Radio Configuration Card -->
       <div class="card">
         <div class="card-header">
-          <div class="card-title">${icon('hotspot')} Configure ${esc(r.bandLabel)} Hotspot — <code>${esc(r.id)}</code></div>
+          <div class="card-title">${icon('hotspot')} Configure ${esc(r.bandLabel)} Hotspot — <code>${esc(r.id)}</code>${busPillHtml(r)}</div>
           <span class="pill ${selectedStatus.cls}">
             ${r.runtimeUp ? `Live on ${esc(r.activeIfname)} (${esc(r.bssid || 'active')})` : esc(selectedStatus.text)}
           </span>
@@ -462,11 +551,11 @@ export const hotspotView = {
                 <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                   <strong>Multi-SSID Capacity &amp; Airtime Budget</strong>
                   <span class="mono" style="font-size:0.78rem;">
-                    ${radios.map((rad) => `${esc(rad.bandShort)}: <strong>${rad.activeSsidCount ?? (rad.configEnabled ? 1 : 0)}/3</strong>`).join(' · ')}
+                    ${radios.map((rad) => `${esc(rad.bandShort)}${rad.busType ? ` (${esc(rad.busType)})` : ''}: <strong>${rad.activeSsidCount ?? (rad.configEnabled ? 1 : 0)}/${Math.min(3, rad.maxApCount || 3)}</strong>`).join(' · ')}
                   </span>
                 </div>
                 <div class="hint" style="margin-top:3px;">
-                  Your Wi-Fi chip supports up to 16 APs per radio, but keeping to <strong>≤ 3 SSIDs per radio</strong> (Primary + Guest + Alt) keeps beacon overhead negligible (~1.2% on 5 GHz; 0% when disabled). Disabled SSIDs consume zero airtime.
+                  Keeping to <strong>≤ 3 SSIDs per radio</strong> (Primary + Guest + Alt) keeps beacon overhead negligible (~1–2% on 5 GHz; 0% when disabled) while avoiding airtime congestion.
                 </div>
               </div>
             </div>
@@ -521,7 +610,7 @@ export const hotspotView = {
                     ${radios.map((rad) => `
                       <label class="check-row">
                         <input type="checkbox" name="bands" value="${esc(rad.id)}" ${guest.bands.includes(rad.id) ? 'checked' : ''}>
-                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
+                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.busType ? ` · ${esc(rad.busType)}` : ''}${rad.maxApCount === 1 ? ' · 1 AP max' : ''}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
                       </label>
                     `).join('')}
                   </div>
@@ -595,7 +684,7 @@ export const hotspotView = {
                     ${radios.map((rad) => `
                       <label class="check-row">
                         <input type="checkbox" name="bands" value="${esc(rad.id)}" ${alt.bands.includes(rad.id) ? 'checked' : ''}>
-                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
+                        <span>${esc(rad.bandLabel)} <span class="hint mono">(${esc(rad.id)}${rad.busType ? ` · ${esc(rad.busType)}` : ''}${rad.maxApCount === 1 ? ' · 1 AP max' : ''}${rad.staOnRadio?.enabled ? ' · STA' : ''})</span></span>
                       </label>
                     `).join('')}
                   </div>
@@ -638,6 +727,15 @@ export const hotspotView = {
               </div>
 
               <div class="form-grid">
+                ${(r.supportedBands?.length || 0) > 1 ? `
+                  <div class="field">
+                    <label for="hs-band">Operating Band</label>
+                    <select id="hs-band" name="band">
+                      ${r.supportedBands.map((b) => `<option value="${esc(b)}" ${r.band === b ? 'selected' : ''}>${esc(BAND_LABELS[b] || `${b} GHz`)}</option>`).join('')}
+                    </select>
+                    <div class="hint">This radio supports multiple bands (one active at a time).</div>
+                  </div>
+                ` : ''}
                 <div class="field">
                   <label for="hs-ssid">Network Name (SSID)</label>
                   <input id="hs-ssid" name="ssid" type="text" maxlength="32" value="${esc(r.ssid)}" required>
@@ -645,7 +743,7 @@ export const hotspotView = {
                 <div class="field">
                   <label for="hs-enc">Security Mode</label>
                   <select id="hs-enc" name="encryption">
-                    ${ENC_OPTIONS.map((o) => `<option value="${o.v}" ${r.encryption === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                    ${encOptionsForBand(r.band).map((o) => `<option value="${o.v}" ${r.encryption === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
                   </select>
                 </div>
                 <div class="field">
@@ -682,19 +780,46 @@ export const hotspotView = {
                 <div class="field">
                   <label for="hs-ht">Wi-Fi Standard &amp; Channel Width (HE / VHT / HT)</label>
                   <select id="hs-ht" name="htmode">
-                    ${htmodesForBand(r.band, r.htmode).map((m) => `<option value="${esc(m)}" ${r.htmode === m ? 'selected' : ''}>${esc(htmodeOptionLabel(m))}</option>`).join('')}
+                    ${htmodesForBand(r.band, r.htmode, r.supportedHtmodes).map((m) => `<option value="${esc(m)}" ${r.htmode === m ? 'selected' : ''}>${esc(htmodeOptionLabel(m, !r.supportedHtmodes?.length || r.supportedHtmodes.some((x) => String(x).startsWith('HE')), r.band))}</option>`).join('')}
                   </select>
                 </div>
                 <div class="field">
                   <label for="hs-country">Country Code (Regulatory Domain)</label>
                   <input id="hs-country" name="country" type="text" maxlength="2" value="${esc(r.country === '00' ? '' : r.country)}" placeholder="e.g. US, GB, DE, JP">
-                  <div class="hint">Set your current country so legal 5 GHz &amp; 160 MHz DFS channels unlock properly.</div>
+                  <div class="hint">Set your current country so legal 5 GHz, 6 GHz &amp; 160 MHz channels unlock properly.</div>
                 </div>
               </div>
 
               <div id="hs-mode-info" style="margin-top:10px;">
-                ${renderModeGuidanceHtml(r.band, r.htmode, pendingChannelPick[r.id] || r.channel)}
+                ${renderModeGuidanceHtml(r.band, r.htmode, pendingChannelPick[r.id] || r.channel, r.supportedHtmodes, r.band6NoIr)}
               </div>
+
+              ${r.supports6g ? `
+                <div class="metric-card" style="margin-top:12px; padding:12px 14px;">
+                  <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <div style="flex:1; min-width:220px;">
+                      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <strong>Wi-Fi 6E / 6 GHz Regulatory Unlock (Clear <code>NO-IR</code>)</strong>
+                        <span class="pill ${snap.regdb6g?.unlocked ? 'good' : 'warn'}">
+                          ${snap.regdb6g?.unlocked ? '6 GHz Unlocked' : 'Blocked by NO-IR'}
+                        </span>
+                        ${snap.regdb6g?.persist_enabled ? `<span class="pill accent">Survives Reboots &amp; Updates</span>` : ''}
+                      </div>
+                      <div class="hint" style="margin-top:4px;">
+                        Upstream Linux <code>wireless-regdb</code> marks US 6 GHz channels as <code>NO-IR</code> (passive-only), blocking non-Intel Wi-Fi 6E/7 cards (MT7922 / MT7925) from starting a 6 GHz AP or connecting on 6 GHz.
+                        This patches only the <code>NO-IR</code> bit on 6 GHz while keeping <code>NO-OUTDOOR</code> and stock power limits intact, backed up at <code>/etc/pocket-ap/regulatory.db.orig</code>. Indoor use only; verify local regulations.
+                      </div>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-shrink:0;">
+                      ${snap.regdb6g?.unlocked ? `
+                        <button type="button" class="btn btn-sm" id="hs-6g-regdb-toggle" data-enable="0">Restore Original regdb</button>
+                      ` : `
+                        <button type="button" class="btn btn-sm btn-primary" id="hs-6g-regdb-toggle" data-enable="1">Enable 6 GHz Unlock</button>
+                      `}
+                    </div>
+                  </div>
+                </div>
+              ` : ''}
 
               <details class="mode-guide-details" style="margin-top:10px;">
                 <summary>What do HE, VHT, HT &amp; Channel Widths (20–160 MHz) mean?</summary>
@@ -1010,13 +1135,39 @@ export const hotspotView = {
       }
     });
 
-    // Live HE/VHT/HT & 160 MHz DFS guidance updater
+    // 6 GHz Regulatory Unlock (NO-IR) toggle
+    container.querySelector('#hs-6g-regdb-toggle')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      const enable = btn.dataset.enable === '1';
+      const countryVal = (container.querySelector('#hs-country')?.value || r.country || 'US').trim().toUpperCase() || 'US';
+      btn.disabled = true;
+      btn.textContent = enable ? 'Unlocking 6 GHz…' : 'Restoring…';
+      try {
+        const res = await set6gRegdbUnlock(enable, countryVal);
+        if (!res?.ok) throw new Error(res?.error || 'Failed to update regulatory.db');
+        pushToast(
+          enable
+            ? `6 GHz unlocked for ${res.country || countryVal} (NO-IR cleared live; persisted across reboots). You can now select 6 GHz & Save.`
+            : `Restored original OpenWrt regulatory.db for ${res.country || countryVal}.`,
+          enable ? 'good' : 'info',
+          6000
+        );
+        refresh();
+      } catch (err) {
+        pushToast(`6 GHz regulatory update failed: ${err.message}`, 'crit');
+        btn.disabled = false;
+        btn.textContent = enable ? 'Enable 6 GHz Unlock' : 'Restore Original regdb';
+      }
+    });
+
+    // Live HE/VHT/HT, Band Switch & 160 MHz DFS guidance updater
+    const currentBandVal = () => container.querySelector('#hs-band')?.value || r.band;
     const syncModeGuidance = () => {
       const box = container.querySelector('#hs-mode-info');
       const chEl = container.querySelector('#hs-ch');
       const htEl = container.querySelector('#hs-ht');
       if (!box || !chEl || !htEl) return;
-      box.innerHTML = renderModeGuidanceHtml(r.band, htEl.value, chEl.value);
+      box.innerHTML = renderModeGuidanceHtml(currentBandVal(), htEl.value, chEl.value, r.supportedHtmodes, r.band6NoIr);
       box.querySelector('#hs-fix-160-ch')?.addEventListener('click', () => {
         chEl.value = '36';
         pendingChannelPick[r.id] = '36';
@@ -1024,6 +1175,36 @@ export const hotspotView = {
         pushToast('Switched Channel to 36 (supports HE160 with 60s DFS check). Click Save & Apply.', 'info', 5000);
       });
     };
+
+    // Dynamically update Security, Channel, and Width options when switching Operating Band on a multi-band radio
+    container.querySelector('#hs-band')?.addEventListener('change', () => {
+      const b = currentBandVal();
+      const encEl = container.querySelector('#hs-enc');
+      const chEl = container.querySelector('#hs-ch');
+      const htEl = container.querySelector('#hs-ht');
+      const supportsHe = !r.supportedHtmodes?.length || r.supportedHtmodes.some((x) => String(x).startsWith('HE'));
+      if (encEl) {
+        const opts = encOptionsForBand(b);
+        const keep = opts.some((o) => o.v === encEl.value) ? encEl.value : opts[0].v;
+        encEl.innerHTML = opts.map((o) => `<option value="${o.v}" ${keep === o.v ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+      }
+      if (chEl) {
+        const defCh = b === '6' ? '37' : b === '5' ? '36' : 'auto';
+        const chs = channelsForBand(b, defCh);
+        chEl.innerHTML = chs.map((ch) => `<option value="${esc(ch)}" ${String(defCh) === String(ch) ? 'selected' : ''}>${ch === 'auto' ? 'Auto' : `Channel ${ch}${channelRegulatoryNote(b, ch)}`}</option>`).join('');
+      }
+      if (htEl) {
+        const modes = htmodesForBand(b, null, r.supportedHtmodes);
+        const defHt = b === '6'
+          ? (modes.includes('HE160') ? 'HE160' : modes[0])
+          : b === '5'
+            ? (modes.includes('HE80') ? 'HE80' : modes.includes('VHT80') ? 'VHT80' : modes[0])
+            : (modes.includes('HE20') ? 'HE20' : 'HT20');
+        htEl.innerHTML = modes.map((m) => `<option value="${esc(m)}" ${defHt === m ? 'selected' : ''}>${esc(htmodeOptionLabel(m, supportsHe, b))}</option>`).join('');
+      }
+      syncModeGuidance();
+    });
+
     container.querySelector('#hs-ht')?.addEventListener('change', syncModeGuidance);
     container.querySelector('#hs-ch')?.addEventListener('change', syncModeGuidance);
     syncModeGuidance();
@@ -1038,6 +1219,7 @@ export const hotspotView = {
       try {
         const info = await saveHotspotRadio(r, {
           enabled: f.enabled.checked,
+          band: f.band ? f.band.value : r.band,
           ssid: f.ssid.value,
           encryption: f.encryption.value,
           key: f.key.value,

@@ -561,7 +561,7 @@ function renderGlSlateClassicSvg(status) {
   `;
 }
 
-// GL.iNet GL-MV1000 / GL-MV1000W (Brume / Brume-W) & GL-MT2500 (Brume 2) —
+// GL.iNet GL-MT2500 (Brume 2) —
 // sleek antenna-less pocket aluminum/matte slab with beveled lid, side cooling ribs, front LED.
 function renderGlBrumeSvg(status) {
   const { ledFill, ledGlow } = ledMeta(status);
@@ -1263,17 +1263,272 @@ function renderGenericRouterSvg(status) {
   `;
 }
 
+// Netgear R6220 / R6230 / R6120 (AC1200) — horizontal low-profile chassis with
+// two tall slender vertical rear antennas, glossy top deck with centered 9-LED strip,
+// and signature inward-sloping front skirt with geometric alternating triangle lattice.
+function renderNetgearR6220Svg({ online, apUp }) {
+  const ledFill = online ? 'var(--led-up, #a1ec38)' : apUp ? 'var(--led-warn, #ffbf00)' : 'var(--text-light)';
+  const wifiLed = apUp ? 'var(--led-up, #a1ec38)' : 'var(--text-light)';
+  const ledGlow = online ? 'filter="url(#pap-r6220-glow)"' : '';
+
+  return `
+    <svg viewBox="0 0 264 192" width="218" height="158" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Netgear R6220 (AC1200)">
+      <defs>
+        <filter id="pap-r6220-glow" x="-60%" y="-120%" width="220%" height="340%">
+          <feGaussianBlur stdDeviation="2.4" result="blur"/>
+          <feMerge>
+            <feMergeNode in="blur"/>
+            <feMergeNode in="SourceGraphic"/>
+          </feMerge>
+        </filter>
+        <pattern id="pap-r6220-tri" width="12" height="9" patternUnits="userSpaceOnUse">
+          <polygon points="1.2,1.2 10.8,1.2 6,7.8" fill="none" stroke="var(--accent)" stroke-width="0.95" opacity="0.58"/>
+          <polygon points="6,1.2 12,8.4 0,8.4" fill="none" stroke="var(--accent)" stroke-width="0.65" opacity="0.28"/>
+        </pattern>
+      </defs>
+
+      <!-- Soft ground shadow -->
+      <ellipse cx="132" cy="171" rx="92" ry="9.5" fill="var(--accent-soft)" opacity="0.72"/>
+
+      <!-- TWO TALL SLENDER VERTICAL REAR ANTENNAS (inset from rear corners, slightly tapered) -->
+      <g>
+        <!-- Left antenna -->
+        <path d="M 67 21
+                 C 67 17.5, 70.5 17.5, 71.2 21
+                 L 75.5 98
+                 L 65.5 98 Z"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+        <line x1="69.6" y1="24" x2="71.2" y2="92" stroke="var(--accent)" stroke-width="1" opacity="0.6"/>
+        <!-- Left antenna base hinge collar -->
+        <rect x="64" y="92" width="13" height="8" rx="2.5"
+              fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+
+        <!-- Right antenna -->
+        <path d="M 192.8 21
+                 C 193.5 17.5, 197 17.5, 197 21
+                 L 198.5 98
+                 L 188.5 98 Z"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+        <line x1="194.4" y1="24" x2="192.8" y2="92" stroke="var(--accent)" stroke-width="1" opacity="0.6"/>
+        <!-- Right antenna base hinge collar -->
+        <rect x="187" y="92" width="13" height="8" rx="2.5"
+              fill="var(--surface)" stroke="var(--accent)" stroke-width="1.5"/>
+      </g>
+
+      <!-- MAIN HORIZONTAL NETGEAR R6220 CHASSIS -->
+      <g>
+        <!-- Signature inward-sloping lower front apron / skirt -->
+        <path d="M 33 135
+                 L 231 135
+                 L 221 160
+                 C 219.5 163.5, 216 165.5, 211 165.5
+                 L 53 165.5
+                 C 48 165.5, 44.5 163.5, 43 160 Z"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="2.1" stroke-linejoin="round"/>
+
+        <!-- Geometric alternating triangle lattice across the sloped front apron -->
+        <path d="M 39 138
+                 L 225 138
+                 L 217 159
+                 C 216 161, 213.5 162, 210 162
+                 L 54 162
+                 C 50.5 162, 48 161, 47 159 Z"
+              fill="url(#pap-r6220-tri)"/>
+
+        <!-- Flat glossy horizontal top deck (perspective trapezoid with rounded corners) -->
+        <path d="M 55 95
+                 L 209 95
+                 C 214.5 95, 218.5 97.5, 220.5 102.5
+                 L 231.5 130.5
+                 C 233 134.2, 230.5 137.5, 225.5 137.5
+                 L 38.5 137.5
+                 C 33.5 137.5, 31 134.2, 32.5 130.5
+                 L 43.5 102.5
+                 C 45.5 97.5, 49.5 95, 55 95 Z"
+              fill="var(--surface)" stroke="var(--accent)" stroke-width="2.1" stroke-linejoin="round"/>
+
+        <!-- Subtle glossy bevel sheen across upper top deck -->
+        <path d="M 57 98.5 L 207 98.5 C 211 98.5, 214 100.5, 215.5 104 L 222.5 121 L 41.5 121 L 48.5 104 C 50 100.5, 53 98.5, 57 98.5 Z"
+              fill="var(--accent-soft)" opacity="0.42"/>
+
+        <!-- Centered subtle NETGEAR badge bar on top deck -->
+        <line x1="110" y1="113" x2="154" y2="113" stroke="var(--accent)" stroke-width="1.65" stroke-linecap="round" opacity="0.72"/>
+
+        <!-- Signature horizontal strip of 9 status LEDs (Power, Internet, Wi-Fi, LAN 1-4, USB, WPS) -->
+        <g stroke="var(--accent)" stroke-width="0.7">
+          <circle cx="88"  cy="124.5" r="2.1" fill="${ledFill}" ${ledGlow}/>
+          <circle cx="99"  cy="124.5" r="2.0" fill="${ledFill}" ${ledGlow}/>
+          <circle cx="110" cy="124.5" r="2.0" fill="${wifiLed}"/>
+          <circle cx="121" cy="124.5" r="1.9" fill="${wifiLed}"/>
+          <circle cx="132" cy="124.5" r="1.9" fill="var(--accent-soft)"/>
+          <circle cx="143" cy="124.5" r="1.9" fill="var(--accent-soft)"/>
+          <circle cx="154" cy="124.5" r="1.9" fill="var(--accent-soft)"/>
+          <circle cx="165" cy="124.5" r="1.9" fill="var(--accent-soft)"/>
+          <circle cx="176" cy="124.5" r="2.0" fill="${wifiLed}"/>
+        </g>
+
+        <!-- Crisp front lip crease line separating glossy deck from triangle-vent apron -->
+        <line x1="36" y1="137.5" x2="228" y2="137.5" stroke="var(--accent)" stroke-width="1.4" opacity="0.85"/>
+      </g>
+    </svg>
+  `;
+}
+
+// Raspberry Pi 5 Custom Travel Build — compact matte-black case with hexagonal honeycomb top grille
+// revealing the internal M.2 PCIe Wi-Fi 6E card, dual side-mounted brass SMA external V-antennas,
+// and a curved braided USB Gigabit Ethernet NIC dongle emerging from the rear port.
+function renderRaspberryPi5Svg({ online, apUp }) {
+  const ledFill = online ? 'var(--led-up, #a1ec38)' : apUp ? 'var(--led-warn, #ffbf00)' : 'var(--text-light)';
+  const ledGlow = online ? 'filter="url(#pap-rpi5-glow)"' : '';
+
+  return `
+    <svg viewBox="0 0 264 192" width="218" height="158" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Raspberry Pi 5 Travel Router">
+      <defs>
+        <filter id="pap-rpi5-glow" x="-60%" y="-120%" width="220%" height="340%">
+          <feGaussianBlur stdDeviation="2.4" result="blur"/>
+          <feMerge>
+            <feMergeNode in="blur"/>
+            <feMergeNode in="SourceGraphic"/>
+          </feMerge>
+        </filter>
+        <!-- Hexagonal honeycomb top vent mesh pattern -->
+        <pattern id="pap-rpi5-hex" width="12" height="10.4" patternUnits="userSpaceOnUse">
+          <polygon points="6,0.6 11.2,3.4 11.2,7.2 6,10 0.8,7.2 0.8,3.4"
+                   fill="none" stroke="var(--accent)" stroke-width="1.05" opacity="0.72"/>
+        </pattern>
+      </defs>
+
+      <!-- Soft ground shadow under case & dongle -->
+      <ellipse cx="122" cy="175" rx="64" ry="9.5" fill="var(--accent-soft)" opacity="0.7"/>
+      <ellipse cx="42" cy="100" rx="20" ry="5.5" fill="var(--accent-soft)" opacity="0.45"/>
+
+      <!-- CURVED BRAIDED USB-A GIGABIT ETHERNET NIC DONGLE (top-left, matching custom Pi 5 build) -->
+      <g>
+        <!-- Braided pigtail cable arc from top USB plug to Ethernet adapter -->
+        <path d="M 115 68 C 115 35, 86 27, 65 44 L 54 55"
+              fill="none" stroke="var(--accent)" stroke-width="3.6" stroke-linecap="round"/>
+        <path d="M 115 68 C 115 35, 86 27, 65 44 L 54 55"
+              fill="none" stroke="var(--surface-alt)" stroke-width="1.3" stroke-dasharray="2.5 2.5" stroke-linecap="round" opacity="0.8"/>
+
+        <!-- USB-A plug seated in top/rear port -->
+        <rect x="108" y="65" width="14" height="12" rx="2"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.7"/>
+        <line x1="111.5" y1="70" x2="118.5" y2="70" stroke="var(--accent)" stroke-width="1.1" opacity="0.6"/>
+
+        <!-- Compact aluminum USB Gigabit Ethernet NIC body (angled left) -->
+        <g transform="translate(44, 74) rotate(32)">
+          <!-- Strain relief boot -->
+          <rect x="-4" y="-23" width="8" height="6" rx="1.5"
+                fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.4"/>
+          <!-- Dongle housing -->
+          <rect x="-12.5" y="-17" width="25" height="38" rx="4.5"
+                fill="var(--surface)" stroke="var(--accent)" stroke-width="2"/>
+          <!-- Metallic top highlight -->
+          <rect x="-9" y="-13" width="18" height="30" rx="2.5"
+                fill="var(--accent-soft)" opacity="0.45"/>
+          <!-- RJ45 link indicator dot -->
+          <circle cx="0" cy="13" r="2.1" fill="${ledFill}" stroke="var(--accent)" stroke-width="0.8" ${ledGlow}/>
+        </g>
+      </g>
+
+      <!-- TWO SIDE-MOUNTED BRASS SMA CONNECTORS + TALL EXTERNAL V-ANTENNAS (right side) -->
+      <g>
+        <!-- Upper SMA bulkhead nut & barrel -->
+        <rect x="148" y="119" width="11" height="7" rx="1.2"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.5"/>
+        <line x1="153" y1="119" x2="153" y2="126" stroke="var(--accent)" stroke-width="1"/>
+
+        <!-- Lower SMA bulkhead nut & barrel -->
+        <rect x="148" y="146" width="11" height="7" rx="1.2"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.5"/>
+        <line x1="153" y1="146" x2="153" y2="153" stroke="var(--accent)" stroke-width="1"/>
+
+        <!-- REAR VERTICAL ANTENNA (straight upright from upper SMA) -->
+        <path d="M 157 124
+                 L 157 106
+                 L 160 14
+                 C 160.2 10.5, 164.2 10.5, 164.5 14
+                 L 167.5 106
+                 L 167.5 124
+                 C 167.5 127, 157 127, 157 124 Z"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.9" stroke-linejoin="round"/>
+        <line x1="162.3" y1="18" x2="162.3" y2="102" stroke="var(--accent)" stroke-width="1" opacity="0.55"/>
+        <!-- Articulated knuckle joint -->
+        <line x1="157.5" y1="106" x2="167" y2="106" stroke="var(--accent)" stroke-width="1.3"/>
+        <line x1="157.5" y1="112" x2="167" y2="112" stroke="var(--accent)" stroke-width="1"/>
+
+        <!-- FRONT ANGLED ANTENNA (swept out at ~42 deg from lower SMA, matching photo V-angle) -->
+        <g>
+          <!-- Vertical elbow collar at SMA -->
+          <rect x="158" y="133" width="11" height="20" rx="2.5"
+                fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.7"/>
+          <!-- Angled whip/paddle arm -->
+          <path d="M 160 131
+                   L 236 44
+                   C 238.5 41.2, 242 44.2, 239.6 47.4
+                   L 168.5 139
+                   C 166 142, 158 135, 160 131 Z"
+                fill="var(--surface)" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+          <line x1="166" y1="132" x2="236" y2="48" stroke="var(--accent)" stroke-width="1" opacity="0.55"/>
+        </g>
+      </g>
+
+      <!-- COMPACT RUBBER FEET UNDER CASE -->
+      <path d="M 88 168 C 89 172.5, 95 173, 97 169" fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M 133 168 C 134 172.5, 140 173, 142 169" fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.6" stroke-linecap="round"/>
+
+      <!-- MAIN MATTE-BLACK RASPBERRY PI 5 COMPACT ENCLOSURE (taller portrait proportion matching real case) -->
+      <g>
+        <!-- Main enclosure body -->
+        <rect x="80" y="75" width="70" height="94" rx="4.5"
+              fill="var(--surface)" stroke="var(--accent)" stroke-width="2.2"/>
+
+        <!-- Subtle bottom front lip bevel -->
+        <path d="M 80 160 L 150 160 L 150 165.5 C 150 167.5, 148.5 169, 146.5 169 L 83.5 169 C 81.5 169, 80 167.5, 80 165.5 Z"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.4"/>
+
+        <!-- Subtle top lid bezel sheen -->
+        <rect x="84" y="79" width="62" height="77" rx="2.5"
+              fill="var(--accent-soft)" opacity="0.28"/>
+
+        <!-- Recessed dark cutout showing internal M.2 PCIe Wi-Fi 6E card beneath honeycomb mesh -->
+        <rect x="90" y="88" width="50" height="58" rx="6"
+              fill="var(--surface-alt)" stroke="var(--accent)" stroke-width="1.35"/>
+
+        <!-- Internal M.2 MT7922 Wi-Fi 6E PCB + shielded RF module visible through the hex grille -->
+        <rect x="103" y="102" width="24" height="30" rx="2"
+              fill="var(--surface)" stroke="var(--accent)" stroke-width="1.15" opacity="0.82"/>
+        <circle cx="108.5" cy="108" r="1.4" fill="var(--accent)" opacity="0.6"/>
+        <circle cx="121.5" cy="108" r="1.4" fill="var(--accent)" opacity="0.6"/>
+        <line x1="107.5" y1="117" x2="122.5" y2="117" stroke="var(--accent)" stroke-width="1" opacity="0.55"/>
+        <line x1="107.5" y1="122" x2="119.5" y2="122" stroke="var(--accent)" stroke-width="1" opacity="0.55"/>
+        <line x1="107.5" y1="127" x2="121.5" y2="127" stroke="var(--accent)" stroke-width="1" opacity="0.55"/>
+
+        <!-- Hexagonal honeycomb ventilation grille overlay -->
+        <rect x="90" y="88" width="50" height="58" rx="6"
+              fill="url(#pap-rpi5-hex)"/>
+
+        <!-- Subtle power/status LED on front bezel lip -->
+        <circle cx="93" cy="164.5" r="2.2" fill="${ledFill}" stroke="var(--accent)" stroke-width="0.9" ${ledGlow}/>
+        <rect x="101" y="163.2" width="15" height="2.6" rx="1.2" fill="var(--accent)" opacity="0.55"/>
+      </g>
+    </svg>
+  `;
+}
+
 export function identifyDeviceProfile(board) {
   const key = `${board?.boardName || ''} ${board?.model || ''}`.toLowerCase();
   if (key.includes('mt3000') || key.includes('beryl-ax') || key.includes('beryl ax')) return 'gl-mt3000';
   if (key.includes('axt1800') || key.includes('ax1800') || key.includes('slate-ax') || key.includes('slate ax')) return 'gl-axt1800';
   if (key.includes('mt6000') || key.includes('flint 2') || key.includes('flint-2') || key.includes('flint2')) return 'gl-mt6000';
-  if (key.includes('mv1000') || key.includes('mt2500') || key.includes('brume')) return 'gl-brume';
+  if (key.includes('mt2500') || key.includes('brume')) return 'gl-brume';
   if (key.includes('a1300') || key.includes('ar750s') || key.includes('mt1300') || key.includes('slate')) return 'gl-slate-classic';
   if (key.includes('beryl')) return 'gl-mt3000';
   if (key.includes('tr3000') || key.includes('cudy')) return 'cudy-tr3000';
+  if (key.includes('r6220') || key.includes('r6230') || key.includes('r6120') || (key.includes('netgear') && key.includes('ac1200'))) return 'netgear-r6220';
   if (key.includes('openwrt,one') || key.includes('openwrt_one') || key.includes('openwrt one')) return 'openwrt-one';
   if (key.includes('bananapi') || key.includes('banana pi') || key.includes('bpi-r') || key.includes('bpi_r') || key.includes('bpi-rv')) return 'banana-pi';
+  if (key.includes('raspberrypi,5') || key.includes('raspberry pi 5')) return 'raspberry-pi-5';
   if (key.includes('raspberrypi') || key.includes('raspberry pi')) return 'raspberry-pi';
   return 'generic';
 }
@@ -1286,8 +1541,10 @@ export function renderDeviceIllustration(board, status) {
     case 'gl-brume':         return renderGlBrumeSvg(status);
     case 'gl-slate-classic': return renderGlSlateClassicSvg(status);
     case 'cudy-tr3000':      return renderCudyTr3000Svg(status);
+    case 'netgear-r6220':    return renderNetgearR6220Svg(status);
     case 'openwrt-one':      return renderOpenWrtOneSvg(status);
     case 'banana-pi':        return renderBananaPiSvg(status);
+    case 'raspberry-pi-5':   return renderRaspberryPi5Svg(status);
     case 'raspberry-pi':     return renderRaspberryPiSvg(status);
     default:                 return renderGenericRouterSvg(status);
   }

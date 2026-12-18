@@ -22,7 +22,7 @@ find_tether_netdev() {
 	for p in /sys/class/net/*; do
 		_d="$(basename "$p")"
 		case "$_d" in
-			lo|eth0|eth1|br-*|phy*|wg*|tailscale*) continue ;;
+			lo|br-*|phy*|wlan*|wg*|tailscale*|wan|lan[0-9]*) continue ;;
 		esac
 		_drv="$(get_netdev_driver "$_d" || true)"
 		if [ -n "$_drv" ] && is_tether_driver "$_drv"; then
@@ -68,15 +68,15 @@ cmd_attach() {
 		printf '{"ok":false,"error":"No USB tethering network interface detected"}\n'
 		return 1
 	fi
-	# Guard against ever binding built-in LAN/WAN/Wi-Fi interfaces
+	# Guard against ever binding virtual, wireless, or DSA switch interfaces (driver check enforces USB tether only)
 	case "$DEV" in
-		lo|eth0|eth1|br-*|phy*|wg*)
+		lo|br-*|phy*|wlan*|wg*|tailscale*|wan|lan[0-9]*)
 			printf '{"ok":false,"error":"Refused non-USB interface"}\n'
 			return 1
 			;;
 	esac
 	DRV="$(get_netdev_driver "$DEV" || true)"
-	if [ -n "$DRV" ] && ! is_tether_driver "$DRV"; then
+	if [ -z "$DRV" ] || ! is_tether_driver "$DRV"; then
 		printf '{"ok":false,"error":"Unsupported driver"}\n'
 		return 1
 	fi

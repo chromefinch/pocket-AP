@@ -1,0 +1,10 @@
+#!/bin/sh /etc/rc.common
+# Pocket-AP 6 GHz Regulatory Database (NO-IR) boot persistence helper.
+# Re-applies the opt-in 6 GHz NO-IR patch before network/hostapd starts (survives wireless-regdb upgrades).
+
+START=19
+
+start() {
+	[ -x /usr/libexec/pocket-ap-regdb ] || return 0
+	/usr/libexec/pocket-ap-regdb apply >/dev/null 2>&1 || true
+}

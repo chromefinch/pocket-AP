@@ -212,7 +212,11 @@ do_reset_defaults() {
 	(
 		sleep 5
 		CUR="$(read_gpio_pos)"
-		[ "$SW_INVERT" = "true" ] && { [ "$CUR" = "on" ] && CUR="off" || CUR="on"; }
+		if [ "$SW_INVERT" = "true" ]; then
+			if [ "$CUR" = "on" ]; then CUR="off"
+			elif [ "$CUR" = "off" ]; then CUR="on"
+			fi
+		fi
 		if [ "$CUR" = "on" ]; then
 			logger -t pocket-ap-switch "Executing factory reset via hardware switch!"
 			rm -f "$RESET_PID_FILE"

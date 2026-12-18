@@ -458,6 +458,7 @@ export const dashboardView = {
               </div>
 
               <div class="wifi-bands">
+                ${snap.radios?.some((x) => x.supports6g) ? `<a href="#hotspot" class="band ${hs.band6Up ? 'active' : ''}" data-go="hotspot">6G</a>` : ''}
                 <a href="#hotspot" class="band ${hs.band5Up ? 'active' : ''}" data-go="hotspot">5G</a>
                 <a href="#hotspot" class="band ${hs.band24Up ? 'active' : ''}" data-go="hotspot">2.4G</a>
               </div>

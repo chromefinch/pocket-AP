@@ -1,0 +1,69 @@
+#!/bin/sh
+# Pocket-AP Plug-and-Play USB Ethernet NIC WAN hotplug hook (e.g. Raspberry Pi 4/5 with Realtek r8152 / ASIX USB NIC)
+# Only activates when `network.wan` does not exist yet or is already bound to a USB Ethernet NIC,
+# so built-in WAN ports on dedicated routers (eth0 / wan) and smartphone USB tethering are never disturbed.
+
+[ -n "${INTERFACE:-}" ] || exit 0
+case "$INTERFACE" in
+	lo|eth0|wan|lan[0-9]*|br-*|phy*|wlan*|wg*|tailscale*) exit 0 ;;
+esac
+
+is_usb_eth_driver() {
+	case "$1" in
+		r8152|ax88179_178a|asix|lan78xx|smsc95xx|aqc111|rtl8150|sr9700|dm9601) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+if [ "${ACTION:-}" = "add" ]; then
+	# Never steal an interface already enslaved to a bridge (e.g. br-lan)
+	[ -e "/sys/class/net/${INTERFACE}/master" ] && exit 0
+
+	DRV=""
+	if [ -L "/sys/class/net/${INTERFACE}/device/driver" ]; then
+		DRV="$(basename "$(readlink "/sys/class/net/${INTERFACE}/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+	fi
+	is_usb_eth_driver "$DRV" || exit 0
+
+	# Only manage network.wan if it does not exist yet, was previously bound by Pocket-AP,
+	# or is currently pointing to another USB Ethernet NIC driver (never overwrite built-in eth0/eth1/wan/sfp/etc.)
+	WAN_EXISTS=0
+	uci -q get network.wan >/dev/null 2>&1 && WAN_EXISTS=1
+	CUR_WAN_DEV="$(uci -q get network.wan.device 2>/dev/null || true)"
+	MANAGED="$(uci -q get network.wan.pocket_ap_usb_wan 2>/dev/null || true)"
+	if [ "$WAN_EXISTS" = "1" ] && [ "$MANAGED" != "1" ]; then
+		CUR_WAN_DRV=""
+		if [ -n "$CUR_WAN_DEV" ] && [ -L "/sys/class/net/${CUR_WAN_DEV}/device/driver" ]; then
+			CUR_WAN_DRV="$(basename "$(readlink "/sys/class/net/${CUR_WAN_DEV}/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+		fi
+		is_usb_eth_driver "$CUR_WAN_DRV" || exit 0
+	fi
+
+	# Never bind an interface referenced in any LAN/bridge UCI port list
+	if uci -q show network 2>/dev/null | grep -E '\.(ports|device)=' | grep -qE "(['= ]|^)${INTERFACE}([' ]|$)"; then
+		[ "$CUR_WAN_DEV" = "$INTERFACE" ] || exit 0
+	fi
+
+	if [ "$CUR_WAN_DEV" != "$INTERFACE" ] || [ "$MANAGED" != "1" ]; then
+		uci -q set network.wan=interface
+		uci -q set "network.wan.device=$INTERFACE"
+		uci -q set network.wan.proto='dhcp'
+		uci -q set network.wan.metric='10'
+		uci -q set network.wan.pocket_ap_usb_wan='1'
+		uci -q set network.wan6=interface
+		uci -q set "network.wan6.device=$INTERFACE"
+		uci -q set network.wan6.proto='dhcpv6'
+		uci -q commit network
+		ubus call network reload >/dev/null 2>&1 || true
+		logger -t pocket-ap-usb-wan "Bound USB Ethernet NIC ${INTERFACE} (${DRV}) to network.wan"
+	fi
+	( sleep 1; ifup wan >/dev/null 2>&1; ifup wan6 >/dev/null 2>&1 ) &
+elif [ "${ACTION:-}" = "remove" ]; then
+	CUR_WAN_DEV="$(uci -q get network.wan.device 2>/dev/null || true)"
+	MANAGED="$(uci -q get network.wan.pocket_ap_usb_wan 2>/dev/null || true)"
+	if [ "$CUR_WAN_DEV" = "$INTERFACE" ] && [ "$MANAGED" = "1" ]; then
+		( ifdown wan >/dev/null 2>&1; ifdown wan6 >/dev/null 2>&1 ) &
+		logger -t pocket-ap-usb-wan "USB Ethernet WAN NIC ${INTERFACE} removed"
+	fi
+fi
+exit 0

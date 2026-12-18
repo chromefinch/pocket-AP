@@ -645,6 +645,8 @@ function readTetherStatus() {
 		let kind = 'usb';
 		if (vid == '05ac') kind = 'ios';
 		else if (vid == '18d1' || vid == '04e8' || vid == '2a70' || vid == '22b8' || vid == '2717' || vid == '0bb4' || vid == '1004' || vid == '12d1') kind = 'android';
+		else if (vid == '0e8d' || vid == '148f' || vid == '0cf3' || vid == '2357') kind = 'usb_wifi';
+		else if (vid == '0bda' || vid == '0b95' || vid == '0424' || vid == '2eca') kind = 'usb_nic';
 		push(usbPhones, {
 			bus_id: name,
 			vendor_id: vid,
@@ -660,7 +662,7 @@ function readTetherStatus() {
 	let netdev = null;
 	for (let p in (glob('/sys/class/net/*') ?? [])) {
 		let dev = replace(p, /^.*\//, '');
-		if (dev == 'lo' || dev == 'eth0' || dev == 'eth1' || substr(dev, 0, 3) == 'br-' || substr(dev, 0, 3) == 'phy' || substr(dev, 0, 2) == 'wg')
+		if (dev == 'lo' || dev == 'wan' || substr(dev, 0, 3) == 'br-' || substr(dev, 0, 3) == 'phy' || substr(dev, 0, 4) == 'wlan' || substr(dev, 0, 2) == 'wg')
 			continue;
 		let drvLink = readlink(`${p}/device/driver`);
 		if (!drvLink) continue;
@@ -695,10 +697,13 @@ function readTetherStatus() {
 		state = uciDisabled ? 'disabled' : 'ready';
 	} else if (length(usbPhones) > 0) {
 		let hasIos = false;
+		let hasAndroid = false;
 		for (let u in usbPhones) {
 			if (u.kind == 'ios') hasIos = true;
+			else if (u.kind == 'android') hasAndroid = true;
 		}
-		state = hasIos ? 'awaiting_ios_trust' : 'awaiting_android_tether';
+		if (hasIos) state = 'awaiting_ios_trust';
+		else if (hasAndroid) state = 'awaiting_android_tether';
 	}
 
 	return {
@@ -2354,11 +2359,113 @@ function runPortalAutoLogin(dryRun) {
 	return st.last ?? { ok: false, result: 'error', summary: 'Portal auto-login returned no output.' };
 }
 
+function readPhyCapabilities() {
+	let out = {};
+	if (!nl80211Mod) return out;
+	try {
+		let list = nl80211Mod.request(
+			nl80211Mod.const.NL80211_CMD_GET_WIPHY,
+			nl80211Mod.const.NLM_F_DUMP,
+			{ split_wiphy_dump: true }
+		);
+		if (type(list) != 'array') return out;
+		for (let w in list) {
+			let name = w?.wiphy_name;
+			if (!name) continue;
+			let bands = [];
+			let band6NoIr = false;
+			let band6Disabled = true;
+			for (let b in (w.wiphy_bands ?? [])) {
+				if (!b || !b.freqs) continue;
+				for (let f in b.freqs) {
+					let m = +(f.freq ?? 0);
+					if (m >= 2400 && m < 2500) {
+						if (index(bands, '24') < 0) push(bands, '24');
+					} else if (m >= 5000 && m < 5900) {
+						if (index(bands, '5') < 0) push(bands, '5');
+					} else if (m >= 5925 && m < 7200) {
+						if (index(bands, '6') < 0) push(bands, '6');
+						if (!f.disabled) band6Disabled = false;
+						if (f.no_ir) band6NoIr = true;
+					}
+				}
+			}
+			let maxAp = 1;
+			for (let c in (w.interface_combinations ?? [])) {
+				for (let lim in (c.limits ?? [])) {
+					if (lim?.types?.ap && +lim.max > maxAp) maxAp = +lim.max;
+				}
+			}
+			out[name] = {
+				bands,
+				supports_6g: index(bands, '6') >= 0,
+				band6_no_ir: band6NoIr,
+				band6_disabled: index(bands, '6') >= 0 ? band6Disabled : true,
+				max_ap: maxAp
+			};
+		}
+	} catch (e) {}
+	return out;
+}
+
+function readRegdb6gQuick(phyCaps) {
+	let has6gPhy = false;
+	let phyHasNoIr = false;
+	for (let k in keys(phyCaps ?? {})) {
+		if (phyCaps[k]?.supports_6g) {
+			has6gPhy = true;
+			if (phyCaps[k].band6_no_ir) phyHasNoIr = true;
+		}
+	}
+	let persistEnabled = false;
+	let country = 'US';
+	let raw = readfile('/etc/pocket-ap/regdb-6g.json');
+	if (raw) {
+		try {
+			let j = json(raw);
+			if (type(j) == 'object') {
+				persistEnabled = !!j.enabled;
+				if (j.country) country = uc(trim(`${j.country}`));
+			}
+		} catch (e) {}
+	}
+	return {
+		supported: has6gPhy,
+		country,
+		persist_enabled: persistEnabled,
+		backup_exists: !!access('/etc/pocket-ap/regulatory.db.orig'),
+		phy_has_no_ir: phyHasNoIr,
+		unlocked: has6gPhy && !phyHasNoIr
+	};
+}
+
+function callRegdbHelper(action, country) {
+	if (!access('/usr/libexec/pocket-ap-regdb')) {
+		return { ok: false, error: '6 GHz regulatory helper is not installed.' };
+	}
+	let cc = uc(trim(`${country ?? ''}`));
+	if (!match(cc, /^[A-Z]{2}$/)) cc = '';
+	let cmd = cc
+		? `/usr/libexec/pocket-ap-regdb ${shellquote(action)} ${shellquote(cc)} 2>/dev/null`
+		: `/usr/libexec/pocket-ap-regdb ${shellquote(action)} 2>/dev/null`;
+	let fd = popen(cmd);
+	let out = fd ? trim(fd.read('all') ?? '') : '';
+	if (fd) fd.close();
+	if (out) {
+		try {
+			let parsed = json(out);
+			if (type(parsed) == 'object') return parsed;
+		} catch (e) {}
+	}
+	return { ok: false, error: 'Failed to execute pocket-ap-regdb helper.' };
+}
+
 const methods = {
 	telemetry: {
 		call: function() {
+			let phyCaps = readPhyCapabilities();
 			return {
-				version: '0.2.8',
+				version: '0.2.9',
 				cpu: readCpuStat(),
 				thermal: readThermal(),
 				capabilities: detectCapabilities(),
@@ -2369,10 +2476,27 @@ const methods = {
 				portal_autologin: readPortalAutoLoginStatus(),
 				hw_switch: readSwitchState(),
 				apsta: readApStaState(),
+				phy_caps: phyCaps,
+				regdb_6g: readRegdb6gQuick(phyCaps),
 				ttl: readTtlConfig(),
 				tether: readTetherStatus(),
 				client_survey_running: getClientSurveyPid() != null
 			};
+		}
+	},
+
+	regdb_6g_status: {
+		call: function() {
+			return callRegdbHelper('status', '');
+		}
+	},
+
+	regdb_6g_set: {
+		args: { enabled: false, country: 'US' },
+		call: function(request) {
+			let enable = !!request.args?.enabled;
+			let cc = `${request.args?.country ?? 'US'}`;
+			return callRegdbHelper(enable ? 'enable' : 'disable', cc);
 		}
 	},
 

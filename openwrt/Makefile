@@ -15,7 +15,7 @@ define Package/pocket-ap
   CATEGORY:=LuCI
   SUBMENU:=1. Collections
   TITLE:=Pocket-AP travel router web interface for OpenWrt
-  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +adguardhome +ucode-mod-socket +curl +kmod-wireguard +wireguard-tools +luci-proto-wireguard +kmod-usb-net-ipheth +usbmuxd +kmod-usb-net-rndis +kmod-usb-net-cdc-ncm +kmod-usb-net-cdc-ether
+  DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +rpcd-mod-ucode +rpcd-mod-iwinfo +rpcd-mod-luci +luci-base +ucode-mod-socket +curl +kmod-wireguard +wireguard-tools +luci-proto-wireguard +kmod-usb-net-ipheth +usbmuxd +kmod-usb-net-rndis +kmod-usb-net-cdc-ncm +kmod-usb-net-cdc-ether
   PKGARCH:=all
 endef
 
@@ -37,6 +37,7 @@ define Package/pocket-ap/install
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-speedtest $(1)/etc/init.d/pocket-ap-speedtest
 	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-portal-keepalive $(1)/etc/init.d/pocket-ap-portal-keepalive
+	$(INSTALL_BIN) ./files/etc/init.d/pocket-ap-regdb $(1)/etc/init.d/pocket-ap-regdb
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/acl.d
 	$(INSTALL_DATA) ./files/usr/share/rpcd/acl.d/pocket-ap.json $(1)/usr/share/rpcd/acl.d/pocket-ap.json
 	$(INSTALL_DIR) $(1)/usr/share/rpcd/ucode
@@ -50,6 +51,7 @@ define Package/pocket-ap/install
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-client-survey $(1)/usr/libexec/pocket-ap-client-survey
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-ttl $(1)/usr/libexec/pocket-ap-ttl
 	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-tether $(1)/usr/libexec/pocket-ap-tether
+	$(INSTALL_BIN) ./files/usr/libexec/pocket-ap-regdb $(1)/usr/libexec/pocket-ap-regdb
 	$(INSTALL_DIR) $(1)/etc/rc.button
 	$(INSTALL_BIN) ./files/etc/rc.button/BTN_0 $(1)/etc/rc.button/BTN_0
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
@@ -58,6 +60,7 @@ define Package/pocket-ap/install
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/97-pocket-ap-adguard $(1)/etc/hotplug.d/iface/97-pocket-ap-adguard
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/98-pocket-ap-wg-route $(1)/etc/hotplug.d/iface/98-pocket-ap-wg-route
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
+	$(INSTALL_BIN) ./files/etc/hotplug.d/net/94-pocket-ap-usb-wan $(1)/etc/hotplug.d/net/94-pocket-ap-usb-wan
 	$(INSTALL_BIN) ./files/etc/hotplug.d/net/95-pocket-ap-tether $(1)/etc/hotplug.d/net/95-pocket-ap-tether
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-pocket-ap $(1)/etc/uci-defaults/90-pocket-ap
